@@ -108,6 +108,9 @@ export function WalletView({ accounts, active, loading, runs, keys, setup, canFu
                       <Button onClick={onCreate}>
                         <Plus /> Create an account
                       </Button>
+                      <p className="max-w-sm text-center text-xs text-muted-foreground">
+                        Makes a post-quantum key in this browser and gives it an account address{canFund ? ", funded with test ETH" : ""}.
+                      </p>
                       <Button variant="ghost" size="sm" onClick={onCustomize}>
                         <SlidersHorizontal /> Customize it first
                       </Button>

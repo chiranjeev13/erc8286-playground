@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { ArrowLeft } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -44,7 +44,6 @@ export function App() {
   /** Progress of the one-click setup: key, address, funds. */
   const [setup, setSetup] = useState<Setup | null>(null);
   const [funding, setFunding] = useState<string | null>(null);
-  const autoStarted = useRef(false);
   const keys = useSyncExternalStore(onPqKeysChanged, pqKeys);
   const allStored = useSyncExternalStore(onStoredAccountsChanged, storedAccounts);
   /** The remembered accounts that belong to the deployment the server serves; none until it answers. */
@@ -157,14 +156,6 @@ export function App() {
       setSetup({ stage: "error", message: e instanceof Error ? e.message : String(e) });
     }
   };
-
-  // A first visit gets an account without asking: nothing stored, nothing to choose from.
-  useEffect(() => {
-    if (!info || autoStarted.current || stored.length > 0 || accounts.length > 0) return;
-    autoStarted.current = true;
-    void quickCreate();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [info]);
 
   const patchRun = (id: number, patch: Partial<Run>) => setRuns((rs) => rs.map((r) => (r.id === id ? { ...r, ...patch } : r)));
 

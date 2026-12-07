@@ -327,7 +327,7 @@ FAUCET_PRIVATE_KEY              the funding wallet (optional)
 Optional, with bogota-devnet-2's values as defaults: `DEVNET_RPC`, `CHAIN_ID` (read from the RPC
 when unset), `NETWORK_NAME`, `EXPLORER_URL`, `FAUCET_URL`, `FAUCET_DRIP_ETH` (0.05).
 
-A first visit gets an account without a question: the browser makes a post-quantum key, the
+One click on "Create an account" does the setup: the browser makes a post-quantum key, the
 server reserves a counterfactual address for it, and the funding wallet sends it test ETH. The
 devnet faucet needs a captcha and in-browser proof of work, so it cannot be called for the
 visitor; the funding wallet stands in for it, and it also pays for each send's

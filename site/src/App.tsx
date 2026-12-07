@@ -1,11 +1,11 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { ArrowLeft } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ToastProvider, toastManager } from "@/components/ui/toast";
 import { api, ethStr, execute, frameLabel, isSettingsFrame, short, toWei, transfer, DEAD, MODES, net, SCOPE_WORD, type Account, type FrameSpec, type Info, type Paymaster, type Prepared, type Receipt, type SentFrame, type Sim, type VerifySpec, PRESETS } from "@/lib/api";
 import { createPqKey, findPqKey, onPqKeysChanged, pqKeys, pqSign } from "@/lib/pq";
-import { accountQuery, onStoredAccountsChanged, rememberAccount, storedAccounts } from "@/lib/accounts";
+import { accountQuery, onCurrentNetwork, onStoredAccountsChanged, rememberAccount, setStoredNetwork, storedAccounts } from "@/lib/accounts";
 import { CopyAddress } from "@/components/CopyAddress";
 import { Mascot } from "@/components/Mascot";
 import { SettingsSheet } from "@/components/SettingsSheet";
@@ -46,7 +46,11 @@ export function App() {
   const [funding, setFunding] = useState<string | null>(null);
   const autoStarted = useRef(false);
   const keys = useSyncExternalStore(onPqKeysChanged, pqKeys);
-  const stored = useSyncExternalStore(onStoredAccountsChanged, storedAccounts);
+  const allStored = useSyncExternalStore(onStoredAccountsChanged, storedAccounts);
+  /** The remembered accounts that belong to the deployment the server serves; none until it answers. */
+  const stored = useMemo(() => (info ? allStored.filter((s) => onCurrentNetwork(s, info.chainId, info.factory)) : []), [allStored, info]);
+  const [infoFailed, setInfoFailed] = useState(false);
+  const [storedRead, setStoredRead] = useState(false);
 
   const account = accounts.find((a) => a.address === active) ?? null;
   const payer = usePaymaster ? paymaster : null;
@@ -60,9 +64,11 @@ export function App() {
       try {
         const i = await api<Info>("/api/pg/info");
         Object.assign(net, { name: i.network, explorer: i.explorer, faucet: i.faucet });
+        setStoredNetwork(i.chainId, i.factory);
         setInfo(i);
         setPaymaster(await api<Paymaster>("/api/pg/paymaster"));
       } catch (e) {
+        setInfoFailed(true);
         toastManager.add({ type: "error", title: "Playground server", description: e instanceof Error ? e.message : String(e) });
       }
     })();
@@ -72,7 +78,11 @@ export function App() {
   // state and keeps no record of its own.
   const storedKey = stored.map((s) => s.address).join(",");
   useEffect(() => {
-    if (!storedKey) return;
+    if (!info) return;
+    if (!storedKey) {
+      setStoredRead(true);
+      return;
+    }
     void (async () => {
       const results = await Promise.allSettled(stored.map((s) => api<Account>(`/api/pg/account?${accountQuery(s.address, s.clone)}`)));
       const mine = results.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
@@ -80,9 +90,10 @@ export function App() {
       setAccounts((xs) => [...mine, ...xs.filter((x) => !mine.some((m) => m.address === x.address))]);
       setActive((a) => a ?? mine.find((m) => !m.stale)?.address ?? null);
       if (failed) toastManager.add({ type: "error", title: "Accounts", description: `${failed} stored account${failed > 1 ? "s" : ""} could not be read.` });
+      setStoredRead(true);
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [storedKey]);
+  }, [storedKey, info]);
 
   const refreshAccount = async (address: string) => {
     const clone = stored.find((s) => s.address === address)?.clone ?? accounts.find((x) => x.address === address)?.clone;
@@ -284,7 +295,7 @@ export function App() {
             <WalletView
               accounts={accounts}
               active={active}
-              loading={stored.length > 0 && accounts.length === 0}
+              loading={accounts.length === 0 && ((!info && !infoFailed) || (stored.length > 0 && !storedRead))}
               runs={runs}
               keys={keys}
               setup={setup}

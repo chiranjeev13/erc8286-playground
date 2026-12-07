@@ -11,7 +11,24 @@ export interface StoredAccount {
   owner: string;
   clone: CloneSpec;
   created: string;
+  /** The network and factory it was made on. Entries without them predate bogota-devnet-2. */
+  chainId?: number;
+  factory?: string;
 }
+
+/** The deployment this page talks to, stamped on every account it remembers. */
+let network: { chainId: number; factory: string } | null = null;
+export function setStoredNetwork(chainId: number, factory: string): void {
+  network = { chainId, factory };
+}
+
+/**
+ * Whether a remembered account belongs to the deployment the server now serves. Accounts from
+ * an earlier network or factory stay in storage but are not shown: the server cannot read them,
+ * and their keys may no longer exist.
+ */
+export const onCurrentNetwork = (a: StoredAccount, chainId: number, factory: string): boolean =>
+  a.chainId === chainId && a.factory?.toLowerCase() === factory.toLowerCase();
 
 const STORE = "erc8286-accounts";
 const listeners = new Set<() => void>();
@@ -45,9 +62,11 @@ export const onStoredAccountsChanged = (l: () => void) => {
   return () => listeners.delete(l);
 };
 
-export function rememberAccount(a: Omit<StoredAccount, "created">): void {
-  if (read().some((x) => x.address === a.address)) return;
-  write([{ ...a, created: new Date().toISOString() }, ...read()]);
+export function rememberAccount(a: Omit<StoredAccount, "created" | "chainId" | "factory">): void {
+  const here = (x: StoredAccount) => x.address === a.address && (!network || onCurrentNetwork(x, network.chainId, network.factory));
+  if (read().some(here)) return;
+  // The same address on another deployment is a different account; this one replaces it.
+  write([{ ...a, created: new Date().toISOString(), ...network }, ...read().filter((x) => x.address !== a.address)]);
 }
 
 export function forgetAccount(address: string): void {

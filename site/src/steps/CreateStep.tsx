@@ -70,7 +70,7 @@ export function CreateStep({ keys, onDeployed, onCancel }: Props) {
 
   const title = ["Who signs for it", "How calls run", "What it may do", "Check and create"][step];
   const description = [
-    "A SPHINCS key made in this browser. Every transaction the account sends carries its signature, and no quantum computer can forge it.",
+    "A leanSPHINCS key made in this browser. Every transaction the account sends carries its signature, and no quantum computer can forge it.",
     "Fixed at creation. Decides whether the account's own code sees every call.",
     "You can change these later, with a transaction the account sends to itself.",
     "The address is reserved now. The account is created by its first transaction.",
@@ -91,7 +91,7 @@ export function CreateStep({ keys, onDeployed, onCancel }: Props) {
                 Hash-based, checked by the account itself in its VERIFY frame. The key never leaves this browser and never pays gas.
               </p>
               {keys.length === 0 ? (
-                <Button variant="outline" className="self-start" onClick={() => setKeyRoot(createPqKey().pkRoot)}>
+                <Button variant="outline" className="self-start" onClick={() => void createPqKey().then((k) => setKeyRoot(k.pkRoot))}>
                   <KeyRound /> Generate a post-quantum key
                 </Button>
               ) : (
@@ -106,7 +106,7 @@ export function CreateStep({ keys, onDeployed, onCancel }: Props) {
                       </Label>
                     ))}
                   </RadioGroup>
-                  <Button variant="ghost" size="sm" className="self-start" onClick={() => setKeyRoot(createPqKey().pkRoot)}>
+                  <Button variant="ghost" size="sm" className="self-start" onClick={() => void createPqKey().then((k) => setKeyRoot(k.pkRoot))}>
                     <KeyRound /> Generate another
                   </Button>
                 </Field>

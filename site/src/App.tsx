@@ -1,10 +1,10 @@
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { ArrowLeft } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ToastProvider, toastManager } from "@/components/ui/toast";
-import { api, execute, frameLabel, isSettingsFrame, short, toWei, transfer, DEAD, DORA, FAUCET, SCOPE_WORD, type Account, type FrameSpec, type Info, type Paymaster, type Prepared, type Receipt, type SentFrame, type Sim, type VerifySpec, PRESETS } from "@/lib/api";
-import { findPqKey, onPqKeysChanged, pqKeys, pqSign } from "@/lib/pq";
+import { api, ethStr, execute, frameLabel, isSettingsFrame, short, toWei, transfer, DEAD, MODES, net, SCOPE_WORD, type Account, type FrameSpec, type Info, type Paymaster, type Prepared, type Receipt, type SentFrame, type Sim, type VerifySpec, PRESETS } from "@/lib/api";
+import { createPqKey, findPqKey, onPqKeysChanged, pqKeys, pqSign } from "@/lib/pq";
 import { accountQuery, onStoredAccountsChanged, rememberAccount, storedAccounts } from "@/lib/accounts";
 import { CopyAddress } from "@/components/CopyAddress";
 import { Mascot } from "@/components/Mascot";
@@ -16,7 +16,7 @@ import { CreateStep } from "@/steps/CreateStep";
 import { ResultStep, type Run } from "@/steps/ResultStep";
 import { ReviewStep } from "@/steps/ReviewStep";
 import { TransactionStep } from "@/steps/TransactionStep";
-import { WalletView } from "@/steps/WalletView";
+import { WalletView, type Setup } from "@/steps/WalletView";
 
 /** The dashboard, the create wizard, or one of the three steps of sending. */
 type View = "wallet" | "create" | "transaction" | "review" | "result";
@@ -41,6 +41,10 @@ export function App() {
   /** The run the result step shows; the latest when none was picked from the activity list. */
   const [shownRun, setShownRun] = useState<number | null>(null);
   const [sending, setSending] = useState(false);
+  /** Progress of the one-click setup: key, address, funds. */
+  const [setup, setSetup] = useState<Setup | null>(null);
+  const [funding, setFunding] = useState<string | null>(null);
+  const autoStarted = useRef(false);
   const keys = useSyncExternalStore(onPqKeysChanged, pqKeys);
   const stored = useSyncExternalStore(onStoredAccountsChanged, storedAccounts);
 
@@ -54,7 +58,9 @@ export function App() {
   useEffect(() => {
     void (async () => {
       try {
-        setInfo(await api<Info>("/api/pg/info"));
+        const i = await api<Info>("/api/pg/info");
+        Object.assign(net, { name: i.network, explorer: i.explorer, faucet: i.faucet });
+        setInfo(i);
         setPaymaster(await api<Paymaster>("/api/pg/paymaster"));
       } catch (e) {
         toastManager.add({ type: "error", title: "Playground server", description: e instanceof Error ? e.message : String(e) });
@@ -84,13 +90,70 @@ export function App() {
     setAccounts((xs) => xs.map((x) => (x.address === address ? a : x)));
   };
 
-  const onDeployed = (a: Account) => {
+  const adopt = (a: Account) => {
     if (a.clone) rememberAccount({ address: a.address, owner: a.owner, clone: a.clone });
     setAccounts((xs) => [a, ...xs.filter((x) => x.address !== a.address)]);
     setActive(a.address);
     setView("wallet");
-    toastManager.add({ type: "success", title: "Account address reserved", description: `${short(a.address)} owned by post-quantum key ${short(a.owner)}. Fund it at the faucet, or let the paymaster pay its first transaction.` });
   };
+
+  /** Asks the server's funding wallet for test ETH, then watches the balance arrive. */
+  const fundAccount = async (a: Account): Promise<boolean> => {
+    setFunding(a.address);
+    try {
+      const out = await api<{ funded: boolean; hash: string | null; amount: string; reason: string | null }>("/api/pg/fund", { account: a.address, clone: a.clone });
+      if (!out.funded) return out.reason === "already funded" || out.reason === "already on its way";
+      for (let i = 0; i < 30; i++) {
+        await new Promise((r) => setTimeout(r, 2000));
+        const clone = a.clone ?? undefined;
+        const now = await api<Account>(`/api/pg/account?${accountQuery(a.address, clone)}`);
+        setAccounts((xs) => xs.map((x) => (x.address === a.address ? now : x)));
+        if (BigInt(now.balance) > 0n) {
+          toastManager.add({ type: "success", title: "Funded", description: `${ethStr(out.amount)} test ETH arrived in ${short(a.address)}.` });
+          return true;
+        }
+      }
+      toastManager.add({ type: "warning", title: "Funding is slow", description: "The test ETH was sent but has not arrived yet. Refresh in a moment." });
+      return true;
+    } catch (e) {
+      toastManager.add({ type: "error", title: "Could not fund the account", description: e instanceof Error ? e.message : String(e) });
+      return false;
+    } finally {
+      setFunding(null);
+    }
+  };
+
+  /** One click: a post-quantum key (this browser's, or a new one), an account it owns with the
+   * usual settings, and test ETH in it. */
+  const quickCreate = async () => {
+    try {
+      setSetup({ stage: "key" });
+      // Lets the progress paint before the key's hashing blocks the thread.
+      await new Promise((r) => setTimeout(r, 30));
+      const k = pqKeys()[0] ?? (await createPqKey());
+      setSetup({ stage: "account" });
+      const a = await api<Account>("/api/pg/deploy", { route: 0, scopes: 3, modes: [...MODES], pkSeed: k.pkSeed, pkRoot: k.pkRoot });
+      adopt(a);
+      const i = info ?? (await api<Info>("/api/pg/info"));
+      if (i.funding?.enabled) {
+        setSetup({ stage: "fund", address: a.address });
+        await fundAccount(a);
+      } else {
+        toastManager.add({ type: "info", title: "Account ready", description: `${short(a.address)} is yours. Fund it at the faucet, or let the paymaster pay its first transaction.` });
+      }
+      setSetup(null);
+    } catch (e) {
+      setSetup({ stage: "error", message: e instanceof Error ? e.message : String(e) });
+    }
+  };
+
+  // A first visit gets an account without asking: nothing stored, nothing to choose from.
+  useEffect(() => {
+    if (!info || autoStarted.current || stored.length > 0 || accounts.length > 0) return;
+    autoStarted.current = true;
+    void quickCreate();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [info]);
 
   const patchRun = (id: number, patch: Partial<Run>) => setRuns((rs) => rs.map((r) => (r.id === id ? { ...r, ...patch } : r)));
 
@@ -124,8 +187,7 @@ export function App() {
       frames: frames.length,
       payer: payer !== null,
       sentFrames: [
-        ...(account.deployed ? [] : [{ mode: "DEFAULT", label: "create the account" } as SentFrame]),
-        { mode: "VERIFY", label: `${SCOPE_WORD[verify.scope]}, post-quantum signature`, scope: verify.scope } as SentFrame,
+        { mode: "VERIFY", label: `${SCOPE_WORD[verify.scope]}, signature pre-verified`, scope: verify.scope } as SentFrame,
         ...(payer ? [{ mode: "PAY", label: `paymaster ${short(payer.address)}`, scope: 1 } as SentFrame] : []),
         ...frames.map((f): SentFrame => ({ mode: "SENDER", label: frameLabel(f), atomic: f.atomic })),
       ],
@@ -146,13 +208,13 @@ export function App() {
       const signature = await pqSign(key, prep.digest);
       patchRun(run.id, { signature: { hex: signature, ms: performance.now() - t0 } });
       patchRun(run.id, { status: "simulating" });
-      const out = await api<{ sim: Sim; hash: string | null; gasLimits?: number[] }>("/api/pg/send", { ...plan, signature, nonce: prep.nonce, fees: prep.fees });
+      const out = await api<{ sim: Sim; hash: string | null; preverifyHash: string | null; gasLimits?: number[] }>("/api/pg/send", { ...plan, signature, nonce: prep.nonce, fees: prep.fees });
       if (!out.sim.valid || !out.hash) {
-        patchRun(run.id, { status: "refused", message: out.sim.violation ?? "invalid" });
+        patchRun(run.id, { status: "refused", message: out.sim.violation ?? "invalid", preverifyHash: out.preverifyHash ?? undefined });
         toastManager.add({ type: "error", title: "Refused by the node", description: out.sim.violation ?? "invalid" });
         return;
       }
-      patchRun(run.id, { status: "submitted", hash: out.hash, message: out.sim.prefixShape ?? "prefix ok", gasLimits: out.gasLimits, nonce: prep.nonce, maxCost: out.sim.maxCost ?? undefined });
+      patchRun(run.id, { status: "submitted", hash: out.hash, preverifyHash: out.preverifyHash ?? undefined, message: out.sim.prefixShape ?? "prefix ok", gasLimits: out.gasLimits, nonce: prep.nonce, maxCost: out.sim.maxCost ?? undefined });
       setSending(false);
       for (let i = 0; i < 40; i++) {
         await new Promise((r) => setTimeout(r, 2000));
@@ -188,12 +250,12 @@ export function App() {
               <CopyAddress address={account.address} />
             </Badge>
           )}
-          <Badge variant={info ? "success" : "secondary"}>{info ? `Hegota (chain ${info.chainId}) - block ${Number(info.head).toLocaleString("en-US")}` : "connecting..."}</Badge>
+          <Badge variant={info ? "success" : "secondary"}>{info ? `${info.network} (chain ${info.chainId}) - block ${Number(info.head).toLocaleString("en-US")}` : "connecting..."}</Badge>
           <div className="ms-auto flex items-center gap-3">
-            <a className="text-sm text-muted-foreground underline-offset-4 hover:underline" href={FAUCET} target="_blank" rel="noreferrer">
+            <a className="text-sm text-muted-foreground underline-offset-4 hover:underline" href={net.faucet} target="_blank" rel="noreferrer">
               Faucet
             </a>
-            <a className="text-sm text-muted-foreground underline-offset-4 hover:underline" href={DORA} target="_blank" rel="noreferrer">
+            <a className="text-sm text-muted-foreground underline-offset-4 hover:underline" href={net.explorer} target="_blank" rel="noreferrer">
               Explorer
             </a>
             <a className="text-sm text-muted-foreground underline-offset-4 hover:underline" href="https://eips.ethereum.org/EIPS/eip-8286" target="_blank" rel="noreferrer" title="ERC-8286: Modular Accounts for Frame Transactions">
@@ -225,8 +287,13 @@ export function App() {
               loading={stored.length > 0 && accounts.length === 0}
               runs={runs}
               keys={keys}
+              setup={setup}
+              canFund={info?.funding?.enabled === true}
+              funding={funding}
               onSelect={setActive}
-              onCreate={() => setView("create")}
+              onCreate={() => void quickCreate()}
+              onCustomize={() => setView("create")}
+              onFund={(a) => void fundAccount(a)}
               onSend={() => setView("transaction")}
               onSettings={() => setSettingsOpen(true)}
               onOpenRun={(id) => {
@@ -239,7 +306,10 @@ export function App() {
           {view === "create" && (
             <CreateStep
               keys={keys}
-              onDeployed={onDeployed}
+              onDeployed={(a) => {
+                adopt(a);
+                if (info?.funding?.enabled) void fundAccount(a);
+              }}
               onCancel={accounts.length > 0 || stored.length > 0 ? () => setView("wallet") : undefined}
             />
           )}

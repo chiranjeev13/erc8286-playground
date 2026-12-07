@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: CC0-1.0
 pragma solidity ^0.8.27;
 
+import {IERC7913SignatureVerifier} from "./interfaces/IERC7913SignatureVerifier.sol";
 import {IFrameValidator} from "./interfaces/IFrameValidator.sol";
+import {IPreverifyingValidator} from "./interfaces/IPreverifyingValidator.sol";
 import {LibERC8286} from "./lib/LibERC8286.sol";
 import {LibFrameTxDigest} from "./lib/LibFrameTxDigest.sol";
 import {LibCloneConfig} from "./lib/LibCloneConfig.sol";
-
-interface ISphincsVerifier {
-    function verify(bytes32 pkSeed, bytes32 pkRoot, bytes32 message, bytes calldata sig) external pure returns (bool);
-}
 
 /// @notice A hash-based (post-quantum) frame validator. The account approves a frame
 /// transaction when it carries a SPHINCS signature, by the account's key, over `sig_hash`:
@@ -19,14 +17,22 @@ interface ISphincsVerifier {
 /// no signature of its own for a frame transaction; the account does, in a VERIFY frame,
 /// with whatever scheme it installs. Swapping the validator is the whole migration.
 ///
-/// The verifier is RivaLabs' experimental sphincs-g parameter set
-/// (n=16 h=20 d=5 a=9 k=19 w=16, keccak256, 6,176-byte signatures), from
-/// RivaLabs-Core/Post-Quantum-AA-Infra. It is not standardized SLH-DSA and is unaudited: demo only.
-contract SphincsFrameValidator is IFrameValidator {
+/// The verifier is leanSPHINCS (src/pq/LeanSphincsVerifier.sol, from slice-so/wallet): the
+/// parameter set ethereum/EthLib specifies and EIP-8141 and EIP-8504 name -- keccak256, a 32-byte
+/// public key `PK.seed(16) || PK.root(16)`, 7,740-byte signatures -- behind ERC-7913. Test funds only.
+///
+/// Two ways to present the signature. Inline, in an `ARBITRARY` entry the VERIFY frame names:
+/// one transaction, but the check (about 140k gas) must fit the validation prefix. Or ahead of
+/// time, through `preverify` (IPreverifyingValidator), which records `sig_hash` in the account's
+/// storage; the VERIFY frame, with empty data, then only reads the record. That is what fits
+/// EIP-8141's public mempool, whose validation prefix is capped at 100k gas.
+contract SphincsFrameValidator is IFrameValidator, IPreverifyingValidator {
     /// @custom:storage-location erc7201:erc8286.module.sphincs-frame-validator
     struct Module_Layout {
         bytes32 pkSeed;
         bytes32 pkRoot;
+        /// sig_hashes the owner's signature was checked for ahead of the transaction.
+        mapping(bytes32 => bool) preverified;
     }
 
     /// @dev keccak256(abi.encode(uint256(keccak256("erc8286.module.sphincs-frame-validator")) - 1)) & ~0xff
@@ -34,18 +40,20 @@ contract SphincsFrameValidator is IFrameValidator {
         0x13be87145d8918acf8bd0fe085758eda945ae7d6045ca14ce964e4eef4fbcf00;
 
     uint256 private constant LOW_128 = type(uint128).max;
-    /// @dev Signature length of the sphincs-g blob: R(16) + 19 FORS trees of 160 + 5 layers of 624.
-    /// Kept here rather than imported, since pq/SphincsVerifier.sol compiles with its own
-    /// (viaIR) settings and must stay out of this file's compilation job.
-    uint256 private constant SPHINCS_V2_SIG_LEN = 6176;
+    /// @dev A leanSPHINCS signature's length. The verifier refuses any other, so checking it here
+    /// only saves the call.
+    uint256 private constant LEAN_SPHINCS_SIG_LEN = 7740;
 
     /// @dev Immutables live in code, so they survive the DELEGATECALL into this module.
-    ISphincsVerifier public immutable VERIFIER;
+    IERC7913SignatureVerifier public immutable VERIFIER;
     address private immutable SELF = address(this);
 
     error InvalidPublicKey();
+    error InvalidSignature();
 
-    constructor(ISphincsVerifier verifier) {
+    event Preverified(bytes32 indexed digest);
+
+    constructor(IERC7913SignatureVerifier verifier) {
         VERIFIER = verifier;
     }
 
@@ -108,26 +116,47 @@ contract SphincsFrameValidator is IFrameValidator {
         _;
     }
 
-    /// @dev `data` names an `ARBITRARY` signature entry (see `LibFrameTxDigest.witness`)
-    /// holding the 6,176-byte SPHINCS signature over `sig_hash`. No typed data: there is no
-    /// wallet to show it to, and `sig_hash` already commits everything typed data would.
+    /// @dev Empty `data`: approves if `sig_hash` was preverified for this account. Otherwise
+    /// `data` names an `ARBITRARY` signature entry (see `LibFrameTxDigest.witness`) holding the
+    /// 7,740-byte leanSPHINCS signature over `sig_hash`. No typed data: there is no wallet to
+    /// show it to, and `sig_hash` already commits everything typed data would.
     function validateFrame(bytes calldata data)
         external
         view
         onlyTargetedFrame
         returns (uint8 approvalMode)
     {
-        (bytes32 pkSeed, bytes32 pkRoot) = _key();
-        bytes memory sig = LibFrameTxDigest.witness(data);
-        if (pkRoot == bytes32(0) || sig.length != SPHINCS_V2_SIG_LEN) return LibERC8286.APPROVE_NONE;
-
         uint8 allowedScope = LibERC8286.allowedScope(LibERC8286.currentFrameIndex());
+        if (data.length == 0) {
+            return _layout().preverified[LibERC8286.sigHash()] ? allowedScope : LibERC8286.APPROVE_NONE;
+        }
+        bytes memory sig = LibFrameTxDigest.witness(data);
+        return _signedByOwner(LibERC8286.sigHash(), sig) ? allowedScope : LibERC8286.APPROVE_NONE; // the account masks this
+    }
 
-        // The verifier reverts on malformed input; that is a failed validation, not a bug.
-        try VERIFIER.verify(pkSeed, pkRoot, LibERC8286.sigHash(), sig) returns (bool valid) {
-            if (valid) return allowedScope; // account masks this with the frame's allowed scope
-        } catch {}
-        return LibERC8286.APPROVE_NONE;
+    /// @dev Checks the owner's signature of a coming transaction's `sig_hash` and records it.
+    /// Callable through the account by anyone holding the signature: it approves nothing else.
+    function preverify(bytes32 digest, bytes calldata proof) external {
+        if (!_signedByOwner(digest, proof)) revert InvalidSignature();
+        _layout().preverified[digest] = true;
+        emit Preverified(digest);
+    }
+
+    function isPreverified(bytes32 digest) external view returns (bool) {
+        return _layout().preverified[digest];
+    }
+
+    /// @dev ERC-7913: the key is PK.seed(16) || PK.root(16), and only the selector means valid.
+    /// A revert is a failed check, not a bug.
+    function _signedByOwner(bytes32 digest, bytes memory sig) private view returns (bool) {
+        (bytes32 pkSeed, bytes32 pkRoot) = _key();
+        if (pkRoot == bytes32(0) || sig.length != LEAN_SPHINCS_SIG_LEN) return false;
+        bytes memory key = abi.encodePacked(bytes16(pkSeed), bytes16(pkRoot));
+        try VERIFIER.verify(key, digest, sig) returns (bytes4 answer) {
+            return answer == IERC7913SignatureVerifier.verify.selector;
+        } catch {
+            return false;
+        }
     }
 
     function domainSeparator(address account) public view returns (bytes32) {

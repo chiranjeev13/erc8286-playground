@@ -129,32 +129,59 @@ VERIFY frame, with whatever validator it installed. That makes the signature sch
 choice rather than a protocol change, and it is the reason the EIP exists in the first place:
 a quantum-safe signer has to be deployable before the curve is broken, without a fork.
 
-`SphincsFrameValidator` is that signer. It stores `(pkSeed, pkRoot)` in the account's storage
-under its own ERC-7201 slot, and `validateFrame` accepts a 6,176-byte sphincs-g signature
+`SphincsFrameValidator` is that signer. It reads the account's leanSPHINCS public key,
+`PK.seed(16) || PK.root(16)`, from the clone's configuration (or from its own ERC-7201 slot in
+the account's storage, if `onInstall` ran), and `validateFrame` accepts a 7,740-byte signature
 over `sig_hash`, read from the `ARBITRARY` entry the VERIFY frame names. Nothing on the path
 touches an elliptic curve; forging an approval means
 inverting keccak256. The account does not know which validator it has: `verify()` reads
 `nonce_keys[0]`, delegatecalls, masks the result with the frame's allowed scope and approves.
 
-The verifier (`src/pq/SphincsVerifier.sol`) and the JavaScript signer are
-[RivaLabs](https://github.com/RivaLabs-Core/Post-Quantum-AA-Infra)' experimental sphincs-g parameter set
-(n=16 h=20 d=5 a=9 k=19 w=16, keccak256). It is not
-standardized SLH-DSA and is unaudited. It compiles through the IR pipeline alone (a Hardhat
-override), since its single assembly block does not fit the legacy stack, and nothing imports it.
+The scheme is leanSPHINCS, the parameter set ethereum/EthLib specifies and EIP-8141 and
+EIP-8504 name (keccak256; a hypertree of 8+8+10 levels, 24 FORS trees of height 10, w=4).
+The verifier, [`src/pq/LeanSphincsVerifier.sol`](src/pq/LeanSphincsVerifier.sol), is
+slice-so/wallet's ERC-7913 `LeanSphincsVerifier`, vendored unmodified but for its pragma (the
+EIP-8141 solc fork is a 0.8.36 pre-release). Upstream deploys it at
+`0x911A26244ad217f5992b6540c8171560f86c878b` on every chain through the CREATE2 deployer; built
+here with the fork, its bytecode differs, so it is deployed like the other contracts and its
+address goes in the env file. The browser signs with leanVM's own `lean_sphincs` crate compiled
+to WebAssembly ([`site/src/lib/pq/lean-sphincs`](site/src/lib/pq/lean-sphincs), MIT), in about
+100 ms. `npm run test:leansphincs` checks the signer against EthLib's known answers and the
+compiled verifier against its 24 verification vectors, on Hardhat's in-process EVM.
 
-Measured on the Hegota testnet: the VERIFY frame uses about 389k gas, under the 500k
-`MAX_VERIFY_GAS` mempool cap, and a whole self-paid transfer costs about 608k with the
-signature's calldata. Signing takes about 300 ms in JavaScript (`site/src/lib/pq/sphincs.mjs`,
-the browser signer from the same demo). The playground creates such accounts from a key
-generated in the browser, kept in localStorage: no wallet can hold one yet.
+The verifier's check is about 140k gas (333k for the whole call with its calldata). The playground creates such accounts from a key generated in the
+browser, kept in localStorage: no wallet can hold one yet.
 
 ```bash
-npm run deploy:pq:testnet   # SphincsVerifier_v2, then SphincsFrameValidator(verifier)
+npm run deploy:pq:bogota    # LeanSphincsVerifier, then SphincsFrameValidator(verifier)
 ```
 
-An account is created with `initData = abi.encode(pkSeed, pkRoot)`, each a 16-byte value in
-the top half of its word. A rogue or tampered signature fails validation (`APPROVE_NONE`, so
+A clone is created with the packed public key, `PK.seed(16) || PK.root(16)`, as its
+`initData`; `onInstall` takes `abi.encode(pkSeed, pkRoot)`, each 16 bytes in the top half of its word. A rogue or tampered signature fails validation (`APPROVE_NONE`, so
 `verify()` reverts), which the node reports as `validation prefix frame reverted`.
+
+#### Pre-verification
+
+A public mempool bounds what a validation prefix may spend: bogota-devnet-2's ethrex takes at
+most 100,000 gas of execution across the VERIFY frames plus the signatures' intrinsic cost
+(`MAX_VERIFY_GAS`). A 7,740-byte leanSPHINCS check inside VERIFY costs over 300k with its
+calldata, so such a transaction is only minable if a builder takes it directly. The validator
+therefore also accepts a signature checked beforehand:
+
+1. An ordinary transaction calls `account.preverify(validator, sig_hash, signature)`, or
+   `factory.createAccountAndPreverify(implementation, config, salt, validator, sig_hash,
+   signature)` while the account does not exist. The validator runs the full check and records
+   `sig_hash` in the account's storage (`IPreverifyingValidator`); anyone can send it, since
+   the record says only that the owner signed that hash.
+2. The frame transaction carries no signature, and its VERIFY frame has empty data: the
+   validator finds `sig_hash` recorded and approves. That frame needs about 27k gas and reads
+   only the sender's storage, so the mempool takes it.
+
+`sig_hash` covers the nonce, fees, payer and every frame, so a record approves exactly one
+transaction and cannot be replayed once the nonce moves on. A VERIFY frame that does carry a
+signature is still checked inline, as before. In the playground the funding wallet sends the
+pre-verification (about 350k gas, 410k when it also creates the account), and a refused
+signature stops there, before anything reaches the mempool.
 
 ### Approval scopes
 
@@ -271,32 +298,53 @@ paid by a paymaster (464691), and a prefunded post-quantum account paying for it
 The playground in `site/` is a Vite app with a small API. In development the API is a Vite
 middleware (`site/server/frame-api.ts`); on Vercel the same handler runs as the function
 `api/pg/[[...route]].js` (a stub loading `site/server/vercel-handler.ts`, bundled at build time), with `vercel.json` building the site from the repo root. The server
-holds no key and keeps no state: it reads the chain, predicts addresses, builds and simulates
-frame transactions, and relays the ones the browser signed. Every playground account is owned
+holds no account key and keeps no state: it reads the chain, predicts addresses, builds and
+simulates frame transactions, pre-verifies the browser's signature on chain, and relays the
+frame transaction. Every playground account is owned
 by a post-quantum key (`SphincsFrameValidator`); the ECDSA validator is exercised by the scripts
 only. The browser remembers the accounts it created (address plus clone spec) and the
 post-quantum keys it generated, in localStorage.
 
-Deploy the contracts once with the scripts, then give the project these environment
-variables (the values `npm run deploy:factory:testnet` and `deploy:pq:testnet` wrote to
-`.env.hegota-testnet`):
+The playground runs on ethpandaops' [bogota-devnet-2](https://bogota-devnet-2.ethpandaops.io/)
+(chain 7076692741). Fund the deployer in `.env.bogota` (`DEVNET_PRIVATE_KEY`) at
+https://faucet.bogota-devnet-2.ethpandaops.io, then deploy once:
+
+```bash
+npm run deploy:pq:bogota        # LeanSphincsVerifier, SphincsFrameValidator
+npm run deploy:factory:bogota   # validators, implementation, factory; paymaster and funding wallet if missing
+```
+
+and give the project these environment variables, from `.env.bogota`:
 
 ```
-DEVNET_RPC                      https://rpc1.privacy.ethrex.xyz
 SPHINCSFRAMEVALIDATOR_ADDRESS
 ERC8286ACCOUNTFACTORY_ADDRESS
 ERC8286FRAMEACCOUNT_ADDRESS
 PAYMASTER_ADDRESS
+FAUCET_PRIVATE_KEY              the funding wallet (optional)
 ```
 
-Funding is a person's job: new accounts are reserved unfunded (the faucet, or a
-paymaster-paid first transaction), and the paymaster is topped up at the faucet when the
-settings panel says it is low. The deployer key stays in the env file for the scripts only.
+Optional, with bogota-devnet-2's values as defaults: `DEVNET_RPC`, `CHAIN_ID` (read from the RPC
+when unset), `NETWORK_NAME`, `EXPLORER_URL`, `FAUCET_URL`, `FAUCET_DRIP_ETH` (0.05).
+
+A first visit gets an account without a question: the browser makes a post-quantum key, the
+server reserves a counterfactual address for it, and the funding wallet sends it test ETH. The
+devnet faucet needs a captcha and in-browser proof of work, so it cannot be called for the
+visitor; the funding wallet stands in for it, and it also pays for each send's
+pre-verification (see above). It is the one key the server holds, it drips only
+to an address that is a playground account it can sign for and that is still nearly empty, and
+it is rate-limited per client. Without `FAUCET_PRIVATE_KEY` the playground links to the faucet
+instead. The deployer key stays in the env file for the scripts only.
+
+bogota-devnet-2's public RPC is an eRPC proxy that drops `ethrex_simulateFrameTransaction`, so
+on it the server submits without a dry run and the mempool's validation-prefix check is the
+verdict: a refusal there is shown the same way as a failed simulation.
 
 ### Devnet: sending a frame transaction
 
 `.env.devnet` holds `DEVNET_PRIVATE_KEY`, `DEVNET_RPC`, and the deployed addresses (it is
-gitignored). Fund the key from https://faucet.hegota.ethrex.xyz, then:
+gitignored). Fund the key from https://faucet.hegota.ethrex.xyz, then (or the `:bogota`
+variants, against `.env.bogota`):
 
 ```bash
 npm run deploy            # validator, then the account with it installed by its constructor
@@ -330,8 +378,11 @@ The account must hold ETH before sending: it pays its own gas, since `APPROVE_PA
 charges the transaction cost to the approving contract's balance.
 
 [`scripts/lib/frametx.ts`](scripts/lib/frametx.ts) is the wire-format encoder, ported from
-lambdaclass/ethrex @ `hegota-devnet`. `npm run test:encoder` checks it against that
-implementation's golden vector.
+lambdaclass/ethrex @ `bogota-devnet-2` (`c9d292a`): `fees = [max_fee, max_priority_fee_per_gas]`
+with `max_fee` one budget in wei for the whole transaction, a sig_hash that commits to an elided
+signature's length, and the empty key set for the account nonce. `npm run test:encoder` checks
+it against that implementation's golden vector. The Hegota testnet still runs the earlier
+format, which the encoder no longer produces.
 
 ### Local testing
 

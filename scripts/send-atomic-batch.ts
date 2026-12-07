@@ -18,7 +18,7 @@ import {
   type Address,
   type Hex,
 } from "viem";
-import { Frame, FrameMode, FrameTx, KEYED_NONCE_STATE_GAS, authDigest, nonceManagerFor, nonceSlot, witnessRef, witnessSig } from "./lib/frametx.js";
+import { ECDSA_SIG_LEN, Frame, FrameMode, FrameTx, KEYED_NONCE_STATE_GAS, authDigest, maxFeeFor, nonceManagerFor, nonceSlot, placeholder, witnessRef, witnessSig } from "./lib/frametx.js";
 import { connect, need, simulate, type TypedReceipt } from "./lib/connect.js";
 
 const APPROVE_SCOPE_EXECUTION_AND_PAYMENT = 0x03;
@@ -82,7 +82,8 @@ const nonce = Number(BigInt(stored ?? "0x0"));
 const balance = await client.getBalance({ address: account });
 const block = await client.getBlock();
 const maxPriorityFee = 1_000_000_000n;
-const maxFee = (block.baseFeePerGas ?? 0n) * 2n + maxPriorityFee;
+// max_fee is a budget for the whole transaction (EIP-8141), sized below from its max_gas.
+let maxFee = 0n;
 
 console.log(`account   ${account}  balance ${formatEther(balance)} ETH  nonce ${nonce}`);
 console.log(`validator ${validator}  owner ${owner.address}`);
@@ -158,10 +159,11 @@ const build = (signature?: Hex) =>
       }),
       ...grouped,
     ],
-    signatures: [witnessSig(signature)],
+    signatures: [witnessSig(signature ?? placeholder(ECDSA_SIG_LEN))],
     maxPriorityFee,
     maxFee,
   });
+maxFee = maxFeeFor(build(), block.baseFeePerGas ?? 0n, maxPriorityFee);
 const digest = authDigest(build());
 const tx = build(await owner.sign({ hash: digest }));
 

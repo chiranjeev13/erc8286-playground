@@ -34,9 +34,8 @@ export function TransactionStep({ account, verify, frames, paymaster, payer, onP
   const patch = (id: number, p: Partial<FrameSpec>) => setFrames(frames.map((f) => (f.id === id ? { ...f, ...p } : f)));
   const targetsValid = frames.every((f) => (f.kind === "transfer" ? isAddress(f.target) : f.kind === "execute" ? f.calls.every((c) => isAddress(c.target)) : true));
   const canSelfPay = (account.scopes & 1) !== 0;
-  /** Frame numbering: a deploy frame first if the account does not exist yet, then VERIFY, then the pay frame. */
-  const base = account.deployed ? 0 : 1;
-  const frameIndex = (i: number) => i + base + (payer ? 2 : 1);
+  /** Frame numbering: VERIFY, then the pay frame, then the calls. */
+  const frameIndex = (i: number) => i + (payer ? 2 : 1);
 
   return (
     <div className="flex flex-col gap-6">
@@ -67,29 +66,15 @@ export function TransactionStep({ account, verify, frames, paymaster, payer, onP
         </CardPanel>
       </Card>
 
-      {!account.deployed && (
-        <Card>
-          <CardHeader>
-            <div className="flex items-center gap-2">
-              <Badge variant="secondary">Frame 0: DEFAULT</Badge>
-              <CardTitle>
-                <Hint text="DEFAULT frame, caller ENTRY_POINT: factory.createAccount(implementation, config, salt). The clone's code carries its configuration, so this writes no storage.">Create the account</Hint>
-              </CardTitle>
-            </div>
-            <CardDescription>The account does not exist yet; this frame creates it.</CardDescription>
-          </CardHeader>
-        </Card>
-      )}
-
       <Card>
         <CardHeader>
           <div className="flex items-center gap-2">
-            <Badge variant="info">Frame {base}: VERIFY</Badge>
+            <Badge variant="info">Frame 0: VERIFY</Badge>
             <CardTitle>
-              <Hint text="account.verify(signature): the account picks its validator, masks the result with the frame's allowed scope, then calls APPROVE">Approval</Hint>
+              <Hint text="account.verify(): the validator finds sig_hash pre-verified in the account's storage, masks the result with the frame's allowed scope, then calls APPROVE">Approval</Hint>
             </CardTitle>
           </div>
-          <CardDescription>Checks your post-quantum signature and approves.</CardDescription>
+          <CardDescription>Your post-quantum signature is checked on chain just before, in its own transaction (creating the account if needed); this frame then approves.</CardDescription>
         </CardHeader>
         <CardPanel className="flex flex-wrap items-end gap-8">
           <Field>
@@ -114,7 +99,7 @@ export function TransactionStep({ account, verify, frames, paymaster, payer, onP
         <Card>
           <CardHeader>
             <div className="flex items-center gap-2">
-              <Badge variant="success">Frame {base + 1}: VERIFY</Badge>
+              <Badge variant="success">Frame 1: VERIFY</Badge>
               <CardTitle>
                 <Hint text="Paymaster.pay(), allowed scope 0x1: APPROVE(0x1), no policy">Gas payment</Hint>
               </CardTitle>

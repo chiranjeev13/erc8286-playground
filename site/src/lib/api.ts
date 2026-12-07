@@ -1,7 +1,11 @@
 // Client for the playground API (server/frame-api.ts) and the shared types.
 
-export const DORA = "https://dora.privacy.ethrex.xyz";
-export const FAUCET = "https://faucet.privacy.ethrex.xyz";
+/** The network the server talks to. Defaults until /api/pg/info answers, then the server's. */
+export const net = {
+  name: "Bogota devnet-2",
+  explorer: "https://dora.bogota-devnet-2.ethpandaops.io",
+  faucet: "https://faucet.bogota-devnet-2.ethpandaops.io",
+};
 export const MODES = ["single", "batch", "batch-atomic"] as const;
 export type ModeName = (typeof MODES)[number];
 /** Any address. The two burn addresses are the quick picks. */
@@ -29,9 +33,9 @@ export const ROUTE_HINT = (route: number) => (route === 1 ? "executionRoute() = 
 
 /** How every playground account is signed for: a post-quantum (SPHINCS) key kept in this browser. */
 export const SIGNER_HINT =
-  "SphincsFrameValidator: SPHINCS (sphincs-g, keccak256 only) over sig_hash itself, 6,176-byte signature in an ARBITRARY signature entry, about 389k gas in the VERIFY frame. Verifier: RivaLabs sphincs-g.";
+  "SphincsFrameValidator: leanSPHINCS (keccak256 only) over sig_hash itself. The 7,740-byte signature is checked by LeanSphincsVerifier (ERC-7913) in a pre-verification transaction that records sig_hash in the account's storage; the VERIFY frame only reads that record, to fit the mempool's 100k verification gas cap.";
 
-/** What creates a clone account: enough for the factory, or for a deploy frame. */
+/** What creates a clone account through the factory. */
 export interface CloneSpec {
   implementation: string;
   args: string;
@@ -49,7 +53,7 @@ export interface Account {
   pkSeed: string | null;
   /** Configured for a validator this playground does not sign for; cannot be used here. */
   stale: boolean;
-  /** False until its first transaction, which carries a deploy frame that creates it. */
+  /** False until its first transaction, whose pre-verification creates it. */
   deployed: boolean;
   scopes: number;
   route: number;
@@ -96,9 +100,23 @@ export interface VerifySpec {
   tamper: boolean;
 }
 
+/** The server's funding wallet, which drips test ETH to new accounts. */
+export interface Funding {
+  /** Configured and holding enough for a drip. */
+  enabled: boolean;
+  address: string | null;
+  balance: string;
+  /** What one drip sends, wei. */
+  drip: string;
+}
+
 export interface Info {
   chainId: number;
+  network: string;
   rpc: string;
+  explorer: string;
+  faucet: string;
+  funding: Funding | null;
   /** SphincsFrameValidator. */
   validator: string;
   factory: string;
@@ -108,6 +126,8 @@ export interface Info {
 
 export interface Sim {
   valid: boolean;
+  /** False when the RPC offers no simulation and the mempool's check stood in for it. */
+  simulated?: boolean;
   violation?: string | null;
   prefixShape?: string | null;
   payer?: string | null;
@@ -276,7 +296,7 @@ export function expectation(a: Account, v: VerifySpec, frames: FrameSpec[], paye
   const newScopes = frames.find((f) => f.kind === "setScopes")?.scopes;
   if (newScopes !== undefined && (newScopes & 2) === 0) return { tone: "warning", text: "This removes the account's ability to execute. That cannot be undone: it could never change its own settings again." };
   if (a.route === 0 && frames.some((f) => f.kind === "execute")) return { tone: "warning", text: "This account runs calls directly and has no batch entry point, so the batched call will fail. The account still pays for the transaction." };
-  const created = a.deployed ? "" : " The account does not exist yet: the first frame creates it, and the same transaction is its first.";
+  const created = a.deployed ? "" : " The account does not exist yet: the pre-verification transaction creates it just before.";
   if (payer) return { tone: "success", text: `The account approves the calls, paymaster ${short(payer.address)} pays the gas, and the calls run.${created}` };
   return { tone: "success", text: `The account approves, pays the gas, and the calls run.${created}` };
 }

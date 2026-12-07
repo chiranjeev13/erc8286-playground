@@ -1,7 +1,7 @@
 // Deploys the reference contracts to an EIP-8141 frame-transaction devnet.
 //
 //   npm run deploy            # hegota
-//   npm run deploy:bogota     # bogota-devnet-1
+//   npm run deploy:bogota     # bogota-devnet-2
 //
 // Both deploys are ordinary type-2 transactions: neither contract runs an EIP-8141 opcode
 // in its constructor, so no frame-tx tooling is needed here. The opcodes execute later,
@@ -16,7 +16,7 @@ import { APPROVAL_SCOPES, EXECUTION_MODES, EXECUTION_MODE_NAMES } from "./lib/po
 
 const FAUCETS: Record<string, string> = {
   hegota: "https://faucet.hegota.ethrex.xyz",
-  bogota: "https://faucet.bogota-devnet-1.ethpandaops.io",
+  bogota: "https://faucet.bogota-devnet-2.ethpandaops.io",
   "hegota-testnet": "https://faucet.privacy.ethrex.xyz",
 };
 

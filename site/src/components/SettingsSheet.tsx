@@ -10,7 +10,7 @@ import { Label } from "@/components/ui/label";
 import { Radio, RadioGroup } from "@/components/ui/radio-group";
 import { Separator } from "@/components/ui/separator";
 import { Sheet, SheetDescription, SheetHeader, SheetPanel, SheetPopup, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
-import { ethStr, settingsFrames, FAUCET, MODES, type Account, type FrameSpec, type ModeName, type Paymaster } from "@/lib/api";
+import { ethStr, settingsFrames, net, MODES, type Account, type FrameSpec, type ModeName, type Paymaster } from "@/lib/api";
 
 interface Props {
   /** The selected account, whose on-chain settings can be changed here. */
@@ -144,7 +144,7 @@ function Paymasters({ paymaster }: { paymaster: Paymaster | null }) {
           {paymaster.low && (
             <p className="text-sm text-warning-foreground">
               Running low. Copy its address and top it up at the{" "}
-              <a className="underline underline-offset-4" href={FAUCET} target="_blank" rel="noreferrer">
+              <a className="underline underline-offset-4" href={net.faucet} target="_blank" rel="noreferrer">
                 faucet
               </a>
               .

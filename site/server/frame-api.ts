@@ -5,23 +5,35 @@
 //   GET  /api/pg/account?address=0x..  that account's live config, owner (pkRoot) and balance
 //   GET  /api/pg/paymaster             the common Paymaster (address, balance, low); pays for whatever reaches it
 //   POST /api/pg/prepare               { account, verify, frames, payer? } -> nonce, fees, and sig_hash, which the key signs
-//   POST /api/pg/send                  { account, verify, frames, payer?, nonce, fees, signature } -> simulate, submit
+//   POST /api/pg/send                  { account, verify, frames, payer?, nonce, fees, signature } -> preverify, submit
+//   POST /api/pg/fund                  { account, clone? } -> drips test ETH to a new playground account, if a funding key is set
 //   GET  /api/pg/receipt?hash=0x..     the type-0x06 receipt, or null
 //   GET  /api/pg/history?address=0x..  the account's transactions, newest first: blocks from the explorer, transactions from the node
 //
-// Accounts are ERC8286FrameAccount clones on ethrex's Hegota testnet (chain 8141), each owned
-// by a post-quantum (SPHINCS) key made in the visitor's browser and checked by
-// SphincsFrameValidator. The browser signs sig_hash from /prepare and passes the signature to
-// /send, which puts it in an EIP-8141 ARBITRARY signature entry; this server never signs for
-// an account.
+// Accounts are ERC8286FrameAccount clones on an EIP-8141 devnet (bogota-devnet-2 by default),
+// each owned by a post-quantum (leanSPHINCS) key made in the visitor's browser and checked by
+// SphincsFrameValidator through LeanSphincsVerifier. The browser signs sig_hash from /prepare
+// and passes the signature to /send; this server never signs for an account.
+//
+// The signature does not ride in the frame transaction. EIP-8141's public mempool caps the
+// validation prefix at 100k gas (MAX_VERIFY_GAS), and checking a leanSPHINCS signature takes
+// about 140k. So /send first hands it to the account in an ordinary transaction from the
+// funding wallet (createAccountAndPreverify on the factory, which also creates the account on
+// its first send): the validator checks it there and records sig_hash in the account's storage.
+// The frame transaction then carries no signature, and its VERIFY frame only reads the record.
 // A Paymaster pays for an account that only approves execution; it checks nothing.
+// The one key the server may hold is FAUCET_PRIVATE_KEY: a devnet wallet that drips test ETH
+// to new playground accounts, since the devnet's own faucet needs a captcha, and pays for the
+// preverification transactions.
 
 import { existsSync, readFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { resolve } from "node:path";
+import { privateKeyToAccount } from "viem/accounts";
 import {
   bytesToHex,
   createPublicClient,
+  createWalletClient,
   decodeAbiParameters,
   decodeFunctionData,
   defineChain,
@@ -41,14 +53,13 @@ import {
   FrameMode,
   FrameTx,
   KEYED_NONCE_STATE_GAS,
+  LEAN_SPHINCS_SIG_LEN,
+  maxFeeFor,
   nonceManagerFor,
   nonceSlot,
-  witnessRef,
-  witnessSig,
 } from "../../scripts/lib/frametx.js";
 import { FRAME_MODES, type FrameModeName } from "../../scripts/lib/policy.js";
 
-const CHAIN_ID = 8141;
 const ATOMIC_FLAG = 0x04;
 /** Below this the paymaster is reported as running low; a person refills it at the faucet. */
 const PAYMASTER_LOW = parseEther("0.02");
@@ -56,26 +67,32 @@ const MODE_BATCH = "0x0100000000000000000000000000000000000000000000000000000000
 /** SphincsFrameValidator's ERC-7201 slot: pkSeed here, pkRoot in the next slot. */
 const PQ_SLOT = "0x13be87145d8918acf8bd0fe085758eda945ae7d6045ca14ce964e4eef4fbcf00" as const;
 const PQ_ROOT_SLOT = "0x13be87145d8918acf8bd0fe085758eda945ae7d6045ca14ce964e4eef4fbcf01" as const;
-/** A sphincs-g signature, the only payload SphincsFrameValidator accepts. */
-const SPHINCS_SIG_LEN = 6176;
-// The validation prefix (deploy frame, VERIFY, pay frame) may declare at most 500k gas and
-// 500k state gas in total. Measured on Hegota: a SPHINCS VERIFY frame uses about 402k gas,
-// the pay frame 10k, the deploy frame 23k. The nonce slot takes 97,920 state gas, a clone
-// deploy 335,070. The open paymaster's pay frame checks nothing and costs about 5k.
-const VERIFY_GAS = 455_000;
+/** A leanSPHINCS signature, the only payload SphincsFrameValidator accepts. */
+const SPHINCS_SIG_LEN = LEAN_SPHINCS_SIG_LEN;
+// The validation prefix (VERIFY, then the pay frame) may declare at most 100k gas in the public
+// mempool, and 500k state gas. A VERIFY frame that only reads a preverification record takes
+// well under VERIFY_GAS; the open paymaster's pay frame checks nothing and costs about 5k. The
+// nonce slot takes 97,920 state gas on first use.
+const VERIFY_GAS = 70_000;
 const PAY_GAS = 15_000;
-const DEPLOY_GAS = 25_000;
-const DEPLOY_STATE_GAS = 340_000;
 /** EIP-1167 runtime prefix; the configuration follows the 45-byte clone (LibCloneConfig). */
 const CLONE_PREFIX = "0x363d3d373d3d3d363d73";
 const CLONE_CODE_LEN = 45;
 const MODE_BIT: Record<FrameModeName, number> = { single: 1, "single-atomic": 2, batch: 4, "batch-atomic": 8 };
 const FACTORY_ABI = [
   { type: "function", name: "createAccount", inputs: [{ type: "address" }, { type: "bytes" }, { type: "bytes32" }], outputs: [{ type: "address" }], stateMutability: "nonpayable" },
+  {
+    type: "function",
+    name: "createAccountAndPreverify",
+    inputs: [{ type: "address" }, { type: "bytes" }, { type: "bytes32" }, { type: "address" }, { type: "bytes32" }, { type: "bytes" }],
+    outputs: [{ type: "address" }],
+    stateMutability: "nonpayable",
+  },
   { type: "function", name: "predict", inputs: [{ type: "address" }, { type: "bytes" }, { type: "bytes32" }], outputs: [{ type: "address" }], stateMutability: "view" },
 ] as const;
 
 const VERIFY_ABI = [{ type: "function", name: "verify", inputs: [{ type: "bytes" }], outputs: [] }] as const;
+const PREVERIFY_ABI = [{ type: "function", name: "preverify", inputs: [{ type: "address" }, { type: "bytes32" }, { type: "bytes" }], outputs: [], stateMutability: "nonpayable" }] as const;
 const PAY_ABI = [{ type: "function", name: "pay", inputs: [], outputs: [] }] as const;
 // Account settings are onlySelf, so a SENDER frame targeting the account changes them.
 const SETTINGS_ABI = [
@@ -96,11 +113,20 @@ const READ_ABI = [
   { type: "function", name: "isExecutionModeSupported", inputs: [{ type: "bytes32" }], outputs: [{ type: "bool" }], stateMutability: "view" },
 ] as const;
 
-// This server holds no key. It reads the chain, predicts addresses and relays signed frame
-// transactions; every deployment and all funding happens through the repo's scripts and the
-// faucet. Accounts and the paymaster are funded by people, not by the playground.
+// This server holds no account key. It reads the chain, predicts addresses and relays signed
+// frame transactions; every deployment happens through the repo's scripts. The only key it
+// may hold is the optional funding wallet's, which drips test ETH to new accounts.
 interface Env {
   rpc: string;
+  chainId: number;
+  /** Shown in the header. */
+  network: string;
+  explorer: string;
+  faucet: string;
+  /** The funding wallet's key, if this deployment drips test ETH to new accounts. */
+  funder: Hex | null;
+  /** What one drip sends. */
+  drip: bigint;
   /** SphincsFrameValidator: every playground account's validator, and its nonce key. */
   validator: Hex;
   pqVerifier: Hex | null;
@@ -111,13 +137,48 @@ interface Env {
   impl: Hex;
 }
 
-const ENV_KEYS = ["DEVNET_RPC", "SPHINCSFRAMEVALIDATOR_ADDRESS", "SPHINCSVERIFIER_ADDRESS", "ERC8286ACCOUNTFACTORY_ADDRESS", "ERC8286FRAMEACCOUNT_ADDRESS", "PAYMASTER_ADDRESS"] as const;
+const ENV_KEYS = [
+  "DEVNET_RPC",
+  "CHAIN_ID",
+  "NETWORK_NAME",
+  "EXPLORER_URL",
+  "FAUCET_URL",
+  "FAUCET_PRIVATE_KEY",
+  "FAUCET_DRIP_ETH",
+  "SPHINCSFRAMEVALIDATOR_ADDRESS",
+  "SPHINCSVERIFIER_ADDRESS",
+  "ERC8286ACCOUNTFACTORY_ADDRESS",
+  "ERC8286FRAMEACCOUNT_ADDRESS",
+  "PAYMASTER_ADDRESS",
+] as const;
 
-/** Addresses from the network's env file when developing, from the environment when deployed
- * (Vercel project settings); the environment wins. No key is read anywhere. */
-function loadEnv(): Env | null {
+/** bogota-devnet-2, ethpandaops' EIP-8141 devnet; any setting can be overridden. */
+const DEFAULTS = {
+  rpc: "https://rpc.bogota-devnet-2.ethpandaops.io",
+  network: "Bogota devnet-2",
+  explorer: "https://dora.bogota-devnet-2.ethpandaops.io",
+  faucet: "https://faucet.bogota-devnet-2.ethpandaops.io",
+  drip: "0.05",
+};
+
+/** Chain ids by RPC: read once per process, unless CHAIN_ID names it. */
+const chainIds = new Map<string, Promise<number>>();
+function chainIdOf(rpcUrl: string): Promise<number> {
+  let id = chainIds.get(rpcUrl);
+  if (!id) {
+    id = rpc<Hex>(rpcUrl, "eth_chainId", []).then((h) => Number(BigInt(h)));
+    id.catch(() => chainIds.delete(rpcUrl));
+    chainIds.set(rpcUrl, id);
+  }
+  return id;
+}
+
+/** Settings from the network's env file when developing, from the environment when deployed
+ * (Vercel project settings); the environment wins. The deployer key in the env file is never
+ * read: only the funding wallet's. */
+async function loadEnv(): Promise<Env | null> {
   const kv: Record<string, string> = {};
-  const path = process.env.FRAME_ENV ?? resolve(process.cwd(), "../.env.hegota-testnet");
+  const path = process.env.FRAME_ENV ?? resolve(process.cwd(), "../.env.bogota");
   if (existsSync(path)) {
     for (const line of readFileSync(path, "utf8").split("\n")) {
       const t = line.trim();
@@ -128,8 +189,16 @@ function loadEnv(): Env | null {
   for (const k of ENV_KEYS) if (process.env[k]) kv[k] = process.env[k]!;
   const need = ["SPHINCSFRAMEVALIDATOR_ADDRESS", "ERC8286ACCOUNTFACTORY_ADDRESS", "ERC8286FRAMEACCOUNT_ADDRESS", "PAYMASTER_ADDRESS"];
   if (need.some((k) => !kv[k])) return null;
+  const rpcUrl = kv.DEVNET_RPC ?? DEFAULTS.rpc;
+  const funder = kv.FAUCET_PRIVATE_KEY && /^0x[0-9a-fA-F]{64}$/.test(kv.FAUCET_PRIVATE_KEY) ? (kv.FAUCET_PRIVATE_KEY as Hex) : null;
   return {
-    rpc: kv.DEVNET_RPC ?? "https://rpc1.privacy.ethrex.xyz",
+    rpc: rpcUrl,
+    chainId: kv.CHAIN_ID ? Number(kv.CHAIN_ID) : await chainIdOf(rpcUrl),
+    network: kv.NETWORK_NAME ?? DEFAULTS.network,
+    explorer: (kv.EXPLORER_URL ?? DEFAULTS.explorer).replace(/\/$/, ""),
+    faucet: kv.FAUCET_URL ?? DEFAULTS.faucet,
+    funder,
+    drip: parseEther(kv.FAUCET_DRIP_ETH ?? DEFAULTS.drip),
     validator: getAddress(kv.SPHINCSFRAMEVALIDATOR_ADDRESS!),
     pqVerifier: kv.SPHINCSVERIFIER_ADDRESS ? getAddress(kv.SPHINCSVERIFIER_ADDRESS) : null,
     factory: getAddress(kv.ERC8286ACCOUNTFACTORY_ADDRESS!),
@@ -138,22 +207,36 @@ function loadEnv(): Env | null {
   };
 }
 
-function clients(env: Env) {
-  const chain = defineChain({
-    id: CHAIN_ID,
-    name: "Hegota testnet",
+function chainOf(env: Env) {
+  return defineChain({
+    id: env.chainId,
+    name: env.network,
     nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
     rpcUrls: { default: { http: [env.rpc] } },
   });
-  return { pub: createPublicClient({ chain, transport: http(env.rpc) }) };
+}
+function clients(env: Env) {
+  return { pub: createPublicClient({ chain: chainOf(env), transport: http(env.rpc) }) };
+}
+
+class RpcError extends Error {
+  constructor(message: string, readonly code: number | undefined) {
+    super(message);
+  }
 }
 
 async function rpc<T>(url: string, method: string, params: unknown[]): Promise<T> {
   const res = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
-  const body = (await res.json()) as { result?: T; error?: { message: string } };
-  if (body.error) throw new Error(body.error.message);
+  const body = (await res.json()) as { result?: T; error?: { message: string; code?: number } };
+  if (body.error) throw new RpcError(body.error.message, body.error.code);
   return body.result as T;
 }
+
+/** The RPC does not serve this method: ethrex's simulator behind a proxy that drops it, or
+ * another client entirely. */
+const unsupported = (e: unknown) => e instanceof RpcError && (e.code === -32601 || /method (ignored|not found|not supported)|does not exist/i.test(e.message));
+/** Whether the RPC serves ethrex_simulateFrameTransaction, learned on first use. */
+const canSimulate = new Map<string, boolean>();
 
 /** Frame-tx gossip is best-effort, so the same bytes also go to the sibling RPCs. */
 function peers(url: string): string[] {
@@ -253,7 +336,7 @@ const sending = new Map<string, Promise<unknown>>();
 
 /** The account's sequence under nonce key = the validator, which nonce_keys[0] selects. */
 async function keyedNonce(env: Env, account: Hex): Promise<number> {
-  const stored = await rpc<Hex>(env.rpc, "eth_getStorageAt", [nonceManagerFor(CHAIN_ID), nonceSlot(account, BigInt(env.validator)), "latest"]);
+  const stored = await rpc<Hex>(env.rpc, "eth_getStorageAt", [nonceManagerFor(env.chainId), nonceSlot(account, BigInt(env.validator)), "latest"]);
   return Number(BigInt(stored ?? "0x0"));
 }
 
@@ -421,6 +504,65 @@ async function readPaymaster(env: Env) {
   return { address: env.paymaster, balance, low: balance < PAYMASTER_LOW };
 }
 
+// ---------------------------------------------------------------- the funding wallet
+
+/** Recent drips per client address, for a soft rate limit within one server instance. */
+const drips = new Map<string, number[]>();
+const DRIPS_PER_HOUR = 5;
+const dripping = new Set<string>();
+
+function funderOf(env: Env) {
+  if (!env.funder) return null;
+  const account = privateKeyToAccount(env.funder);
+  return { account, wallet: createWalletClient({ account, chain: chainOf(env), transport: http(env.rpc) }) };
+}
+
+/** The funding wallet's transactions go out one at a time, so two never take the same nonce. */
+let funderQueue: Promise<unknown> = Promise.resolve();
+function fromFunder<T>(work: () => Promise<T>): Promise<T> {
+  const run = funderQueue.then(work, work);
+  funderQueue = run.catch(() => undefined);
+  return run;
+}
+
+/**
+ * Sends a new playground account its first test ETH. Only an account this playground can
+ * sign for, and only while it is still close to empty, so a drip cannot be pointed at an
+ * arbitrary address or repeated on one that already has funds.
+ */
+async function fund(env: Env, body: Record<string, unknown>, client: string) {
+  const funder = funderOf(env);
+  if (!funder) throw new Error(`automatic funding is not set up here; use the faucet: ${env.faucet}`);
+  const account = address(body.account, "account");
+  const view = await assertCurrent(env, account, parseClone(body.clone));
+  if (view.balance >= env.drip / 2n) return { funded: false, hash: null, amount: "0", reason: "already funded" };
+
+  const now = Date.now();
+  const recent = (drips.get(client) ?? []).filter((t) => now - t < 3_600_000);
+  if (recent.length >= DRIPS_PER_HOUR) throw new Error(`too many new accounts from here this hour; use the faucet: ${env.faucet}`);
+  if (dripping.has(account)) return { funded: false, hash: null, amount: "0", reason: "already on its way" };
+
+  dripping.add(account);
+  try {
+    const { pub } = clients(env);
+    const have = await pub.getBalance({ address: funder.account.address });
+    if (have < env.drip * 2n) throw new Error(`the funding wallet is empty; use the faucet: ${env.faucet}`);
+    const hash = await fromFunder(() => funder.wallet.sendTransaction({ to: account, value: env.drip }));
+    drips.set(client, [...recent, now]);
+    return { funded: true, hash, amount: env.drip.toString(), reason: null };
+  } finally {
+    // Long enough for the drip to land, after which the balance check takes over.
+    setTimeout(() => dripping.delete(account), 30_000);
+  }
+}
+
+async function readFunding(env: Env) {
+  const funder = funderOf(env);
+  if (!funder) return { enabled: false, address: null, balance: "0", drip: env.drip.toString() };
+  const balance = await clients(env).pub.getBalance({ address: funder.account.address });
+  return { enabled: balance >= env.drip * 2n, address: funder.account.address, balance: balance.toString(), drip: env.drip.toString() };
+}
+
 // ---------------------------------------------------------------- build and sign
 
 function senderFrames(account: Hex, frames: FrameIn[]): Frame[] {
@@ -470,7 +612,9 @@ async function plan(env: Env, body: Record<string, unknown>) {
 }
 type Plan = Awaited<ReturnType<typeof plan>>;
 interface Fees {
+  /** EIP-8141 `max_fee`: the most, in wei, the payer may be charged for the whole transaction. */
   maxFee: bigint;
+  /** Per gas. */
   maxPriorityFee: bigint;
 }
 
@@ -481,24 +625,22 @@ function parseFees(v: unknown): Fees {
     if (typeof x !== "string" || !/^\d{1,30}$/.test(x)) throw new Error(`${what} must be a decimal string of wei`);
     return BigInt(x);
   };
-  const fees = { maxFee: n(o.maxFee, "maxFee"), maxPriorityFee: n(o.maxPriorityFee, "maxPriorityFee") };
-  if (fees.maxPriorityFee > fees.maxFee) throw new Error("maxPriorityFee above maxFee");
-  return fees;
+  return { maxFee: n(o.maxFee, "maxFee"), maxPriorityFee: n(o.maxPriorityFee, "maxPriorityFee") };
 }
 
 /**
- * The frame transaction for `p`. The owner's signature rides in an ARBITRARY entry whose
- * bytes sig_hash elides, so the transaction without it has the hash the owner signs; the
- * VERIFY frame's data only names that entry.
+ * The frame transaction for `p`. It carries no signature: the owner's is checked beforehand by
+ * the preverification transaction, which also creates the account if it does not exist yet, so
+ * there is no deploy frame either. The VERIFY frame's empty data asks the validator for that
+ * record of sig_hash.
  */
-function buildTx(env: Env, p: Plan, nonce: number, fees: Fees, signature?: Hex): FrameTx {
+function buildTx(env: Env, p: Plan, nonce: number, fees: Fees): FrameTx {
   return new FrameTx({
-    chainId: CHAIN_ID,
+    chainId: env.chainId,
     nonceKeys: [BigInt(env.validator)],
     nonceSeq: nonce,
     sender: p.account,
     frames: [
-      ...(!p.view.deployed && p.view.clone ? [deployFrame(env, p.view.clone)] : []),
       new Frame({
         mode: FrameMode.VERIFY,
         flags: p.scope,
@@ -507,7 +649,7 @@ function buildTx(env: Env, p: Plan, nonce: number, fees: Fees, signature?: Hex):
         // Approving payment bumps the sender's nonce, and that slot's state gas is charged
         // to whichever frame approves payment.
         stateGasLimit: p.payer ? 0 : KEYED_NONCE_STATE_GAS,
-        data: encodeFunctionData({ abi: VERIFY_ABI, functionName: "verify", args: [witnessRef()] }),
+        data: encodeFunctionData({ abi: VERIFY_ABI, functionName: "verify", args: ["0x"] }),
       }),
       ...(p.payer
         ? [
@@ -523,9 +665,8 @@ function buildTx(env: Env, p: Plan, nonce: number, fees: Fees, signature?: Hex):
         : []),
       ...senderFrames(p.account, p.frames),
     ],
-    signatures: [witnessSig(signature)],
-    maxPriorityFee: fees.maxPriorityFee,
     maxFee: fees.maxFee,
+    maxPriorityFee: fees.maxPriorityFee,
   });
 }
 
@@ -534,7 +675,10 @@ async function prepare(env: Env, p: Plan) {
   const nonce = await keyedNonce(env, p.account);
   const block = await rpc<{ baseFeePerGas?: Hex }>(env.rpc, "eth_getBlockByNumber", ["latest", false]);
   const maxPriorityFee = 1_000_000_000n;
-  const fees = { maxPriorityFee, maxFee: BigInt(block.baseFeePerGas ?? "0x0") * 2n + maxPriorityFee };
+  // max_fee is a budget for the whole transaction, sized from its max_gas; that does not depend
+  // on the fees themselves.
+  const maxFee = maxFeeFor(buildTx(env, p, nonce, { maxFee: 0n, maxPriorityFee }), BigInt(block.baseFeePerGas ?? "0x0"), maxPriorityFee);
+  const fees = { maxPriorityFee, maxFee };
   const tx = buildTx(env, p, nonce, fees);
   return { nonce, digest: tx.sigHash(), fees: { maxFee: fees.maxFee.toString(), maxPriorityFee: fees.maxPriorityFee.toString() } };
 }
@@ -544,18 +688,6 @@ async function assertCurrent(env: Env, account: Hex, clone: CloneSpec | null): P
   const view = await readAccount(env, account, await resolveClone(env, account, clone));
   if (view.stale) throw new Error("this account uses a validator the playground no longer signs for; create a new one");
   return view;
-}
-
-/** The DEFAULT frame that creates a counterfactual account, first in the transaction. */
-function deployFrame(env: Env, clone: CloneSpec): Frame {
-  return new Frame({
-    mode: FrameMode.DEFAULT,
-    flags: 0,
-    target: env.factory,
-    gasLimit: DEPLOY_GAS,
-    stateGasLimit: DEPLOY_STATE_GAS,
-    data: encodeFunctionData({ abi: FACTORY_ABI, functionName: "createAccount", args: [clone.implementation, clone.args, clone.salt] }),
-  });
 }
 
 async function parsePayer(env: Env, v: unknown): Promise<Hex | null> {
@@ -571,7 +703,52 @@ function tampered(signature: Hex): Hex {
   return bytesToHex(bytes);
 }
 
-async function send(env: Env, body: Record<string, unknown>) {
+/**
+ * Hands the owner's signature of sig_hash to the account in an ordinary transaction from the
+ * funding wallet, creating the account first if it does not exist yet. A signature the
+ * validator refuses fails the gas estimate, so a refusal costs nothing and sends nothing.
+ */
+async function preverify(env: Env, p: Plan, digest: Hex, signature: Hex): Promise<{ hash: Hex } | { refused: string }> {
+  const funder = funderOf(env);
+  if (!funder) throw new Error("sending needs the funding wallet (FAUCET_PRIVATE_KEY), which pays for checking the signature ahead of the transaction");
+  const { pub } = clients(env);
+  const call = p.view.deployed
+    ? { to: p.account, data: encodeFunctionData({ abi: PREVERIFY_ABI, functionName: "preverify", args: [env.validator, digest, signature] }) }
+    : {
+        to: env.factory,
+        data: encodeFunctionData({ abi: FACTORY_ABI, functionName: "createAccountAndPreverify", args: [p.view.clone!.implementation, p.view.clone!.args, p.view.clone!.salt, env.validator, digest, signature] }),
+      };
+  let gas: bigint;
+  try {
+    gas = await pub.estimateGas({ account: funder.account.address, ...call });
+  } catch (e) {
+    const lines = e instanceof Error ? e.message.split("\n") : [String(e)];
+    const reason = lines.find((l) => /reverted|InvalidSignature|0x8baa579f/i.test(l))?.trim() ?? lines[0]!;
+    return { refused: `the account refused the signature (${reason})` };
+  }
+  const hash = await fromFunder(() => funder.wallet.sendTransaction({ ...call, gas: (gas * 5n) / 4n }));
+  const receipt = await pub.waitForTransactionReceipt({ hash, timeout: 40_000, pollingInterval: 1_500 });
+  if (receipt.status !== "success") return { refused: `the preverification transaction ${hash} reverted` };
+  return { hash };
+}
+
+/**
+ * devnet-2 reports each frame's gas as [regular, state] (EIP-8037); older nodes as one value.
+ * The page reads gasUsed and stateGasUsed.
+ */
+function normalizeReceipt(r: Record<string, unknown> | null) {
+  if (!r || !Array.isArray(r.frameReceipts)) return r;
+  const frameReceipts = r.frameReceipts.map((f: Record<string, unknown>) =>
+    Array.isArray(f.gasUsed) ? { ...f, gasUsed: f.gasUsed[0] ?? "0x0", stateGasUsed: f.gasUsed[1] ?? "0x0" } : f,
+  );
+  return { ...r, frameReceipts };
+}
+
+/** Recent pre-verifications per client address: each costs the funding wallet ~350k gas. */
+const preverifies = new Map<string, number[]>();
+const PREVERIFIES_PER_HOUR = 60;
+
+async function send(env: Env, body: Record<string, unknown>, client: string) {
   const p = await plan(env, body);
   const { account, payer, view } = p;
   const nonce = await keyedNonce(env, account);
@@ -582,25 +759,51 @@ async function send(env: Env, body: Record<string, unknown>) {
   if (Number(body.nonce) !== nonce) throw new Error(`nonce moved to ${nonce}; sign again`);
   let signature = body.signature as Hex;
   if (p.tamper) signature = tampered(signature);
-  const tx = buildTx(env, p, nonce, parseFees(body.fees), signature);
+  const tx = buildTx(env, p, nonce, parseFees(body.fees));
   const raw = tx.raw();
 
-  let sim: Record<string, unknown>;
-  try {
-    sim = await rpc<Record<string, unknown>>(env.rpc, "ethrex_simulateFrameTransaction", [raw, "latest"]);
-  } catch (e) {
-    // The node rejected the envelope outright (static checks): that is a result, not an error.
-    sim = { valid: false, violation: e instanceof Error ? e.message : String(e) };
+  // Pre-verification is paid by the funding wallet, so check what would sink the frame
+  // transaction anyway before paying for it.
+  if (!payer && view.balance < BigInt(tx.maxFee)) {
+    return { sim: { valid: false, violation: "the account cannot cover the transaction's max fee; fund it or let the paymaster pay", simulated: false }, nonce, hash: null, preverifyHash: null };
   }
-  if (!sim.valid) return { sim, nonce, hash: null };
-  const hash = await rpc<Hex>(env.rpc, "eth_sendRawTransaction", [raw]);
+  const now = Date.now();
+  const recent = (preverifies.get(client) ?? []).filter((t) => now - t < 3_600_000);
+  if (recent.length >= PREVERIFIES_PER_HOUR) throw new Error("too many sends from here this hour; try again later");
+  preverifies.set(client, [...recent, now]);
+
+  const pre = await preverify(env, p, tx.sigHash(), signature);
+  if ("refused" in pre) return { sim: { valid: false, violation: pre.refused, simulated: false }, nonce, hash: null, preverifyHash: null };
+
+  let sim: Record<string, unknown> | null = null;
+  if (canSimulate.get(env.rpc) !== false) {
+    try {
+      sim = await rpc<Record<string, unknown>>(env.rpc, "ethrex_simulateFrameTransaction", [raw, "latest"]);
+      canSimulate.set(env.rpc, true);
+    } catch (e) {
+      if (unsupported(e)) canSimulate.set(env.rpc, false);
+      // The node rejected the envelope outright (static checks): that is a result, not an error.
+      else sim = { valid: false, violation: e instanceof Error ? e.message : String(e) };
+    }
+  }
+  if (sim && !sim.valid) return { sim, nonce, hash: null, preverifyHash: pre.hash };
+
+  // Without the simulator (bogota-devnet-2's public RPC drops it) the mempool is the check: it
+  // runs the validation prefix before it accepts a frame transaction, so a refusal there is the
+  // same verdict, reported the same way.
+  let hash: Hex;
+  try {
+    hash = await rpc<Hex>(env.rpc, "eth_sendRawTransaction", [raw]);
+  } catch (e) {
+    if (sim || !(e instanceof RpcError)) throw e;
+    return { sim: { valid: false, violation: e.message, simulated: false }, nonce, hash: null, preverifyHash: pre.hash };
+  }
+  sim ??= { valid: true, simulated: false, prefixShape: "accepted by the mempool (this RPC offers no frame simulation)" };
   await Promise.allSettled(peers(env.rpc).map((u) => rpc(u, "eth_sendRawTransaction", [raw])));
-  return { sim, nonce, hash, account, payer, deploys: !view.deployed, gasLimits: tx.frames.map((f) => Number(f.gasLimit)) };
+  return { sim, nonce, hash, preverifyHash: pre.hash, account, payer, deploys: !view.deployed, gasLimits: tx.frames.map((f) => Number(f.gasLimit)) };
 }
 
 // ---------------------------------------------------------------- history
-
-const DORA = "https://dora.privacy.ethrex.xyz";
 
 interface NodeFrame {
   mode: Hex;
@@ -658,8 +861,8 @@ export interface HistoryItem {
  * hashes them differently from the node, so only its block numbers are used; the transactions
  * themselves are read from the node.
  */
-async function historyBlocks(account: Hex, limit: number): Promise<number[]> {
-  const res = await fetch(`${DORA}/address/${account}?v=transactions&c=${limit}`);
+async function historyBlocks(env: Env, account: Hex, limit: number): Promise<number[]> {
+  const res = await fetch(`${env.explorer}/address/${account}?v=transactions&c=${limit}`);
   if (!res.ok) throw new Error(`Explorer answered HTTP ${res.status}`);
   const html = await res.text();
   const body = html.slice(html.indexOf("<tbody>"), html.indexOf("</tbody>"));
@@ -682,7 +885,7 @@ function framesCalls(account: Hex, f: NodeFrame, ok: boolean): HistoryCall[] {
 
 async function history(env: Env, account: Hex, limit: number): Promise<HistoryItem[]> {
   const me = account.toLowerCase();
-  const blocks = await historyBlocks(account, limit);
+  const blocks = await historyBlocks(env, account, limit);
   const perBlock = await Promise.all(
     blocks.map(async (n) => {
       const b = await rpc<{ timestamp: Hex; transactions: NodeTx[] } | null>(env.rpc, "eth_getBlockByNumber", [toHex(n), true]);
@@ -757,14 +960,31 @@ function holdUntilMined(env: Env, account: Hex, nonce: number): void {
 export async function handle(req: IncomingMessage, res: ServerResponse, next: () => void): Promise<void> {
   const url = new URL(req.url ?? "/", "http://local");
   if (!url.pathname.startsWith("/api/pg/")) return next();
-  const env = loadEnv();
-  if (!env) return reply(res, 503, { error: "Playground addresses are not configured (env file or environment)." });
-
   try {
+    const env = await loadEnv();
+    if (!env) return reply(res, 503, { error: "Playground addresses are not configured (env file or environment)." });
+
     if (url.pathname === "/api/pg/info" && req.method === "GET") {
       const { pub } = clients(env);
-      const head = await pub.getBlockNumber();
-      return reply(res, 200, { chainId: CHAIN_ID, rpc: env.rpc, validator: env.validator, factory: env.factory, paymaster: env.paymaster, head });
+      const [head, funding] = await Promise.all([pub.getBlockNumber(), readFunding(env).catch(() => null)]);
+      return reply(res, 200, {
+        chainId: env.chainId,
+        network: env.network,
+        rpc: env.rpc,
+        explorer: env.explorer,
+        faucet: env.faucet,
+        validator: env.validator,
+        factory: env.factory,
+        paymaster: env.paymaster,
+        head,
+        funding,
+      });
+    }
+
+    const forwarded = String(req.headers["x-forwarded-for"] ?? "").split(",")[0]!.trim();
+    const client = forwarded || req.socket?.remoteAddress || "unknown";
+    if (url.pathname === "/api/pg/fund" && req.method === "POST") {
+      return reply(res, 200, await fund(env, await readJson(req), client));
     }
 
     if (url.pathname === "/api/pg/account" && req.method === "GET") {
@@ -781,7 +1001,7 @@ export async function handle(req: IncomingMessage, res: ServerResponse, next: ()
     if (url.pathname === "/api/pg/receipt" && req.method === "GET") {
       const hash = url.searchParams.get("hash") ?? "";
       if (!/^0x[0-9a-fA-F]{64}$/.test(hash)) return reply(res, 400, { error: "bad hash" });
-      return reply(res, 200, { receipt: await rpc<unknown>(env.rpc, "eth_getTransactionReceipt", [hash]) });
+      return reply(res, 200, { receipt: normalizeReceipt(await rpc<Record<string, unknown> | null>(env.rpc, "eth_getTransactionReceipt", [hash])) });
     }
 
     if (url.pathname === "/api/pg/history" && req.method === "GET") {
@@ -801,7 +1021,7 @@ export async function handle(req: IncomingMessage, res: ServerResponse, next: ()
       const body = await readJson(req);
       const account = address(body.account, "account");
       if (sending.has(account)) return reply(res, 429, { error: "This account's last transaction is still on its way." });
-      const work = send(env, body);
+      const work = send(env, body, client);
       sending.set(account, work);
       try {
         const out = await work;

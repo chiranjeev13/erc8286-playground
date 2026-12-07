@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ArrowUpRight, Droplet, KeyRound, Plus, RefreshCw, Send, Settings } from "lucide-react";
+import { ArrowUpRight, Check, Droplet, KeyRound, Loader2, Plus, RefreshCw, Send, Settings, SlidersHorizontal } from "lucide-react";
 import { Activity } from "@/components/Activity";
 import { AccountAvatar } from "@/components/AccountAvatar";
 import { CopyAddress } from "@/components/CopyAddress";
@@ -10,9 +10,41 @@ import { Button } from "@/components/ui/button";
 import { Card, CardDescription, CardHeader, CardPanel, CardTitle } from "@/components/ui/card";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Skeleton } from "@/components/ui/skeleton";
-import { DORA, ethStr, short, FAUCET, MODES, MODE_HINT, MODE_WORD, ROUTE_HINT, ROUTE_WORD, SIGNER_HINT, type Account } from "@/lib/api";
+import { ethStr, net, short, MODES, MODE_HINT, MODE_WORD, ROUTE_HINT, ROUTE_WORD, SIGNER_HINT, type Account } from "@/lib/api";
 import type { PqKey } from "@/lib/pq";
 import type { Run } from "@/steps/ResultStep";
+
+/** Where the one-click setup is. */
+export type Setup = { stage: "key" | "account" | "fund"; address?: string; message?: undefined } | { stage: "error"; message: string; address?: undefined };
+
+const SETUP_STEPS = [
+  { stage: "key", label: "Generating a post-quantum key in this browser" },
+  { stage: "account", label: "Reserving your account address" },
+  { stage: "fund", label: "Sending it test ETH" },
+] as const;
+
+/** The one-click setup's progress, one line per step. */
+function SetupProgress({ setup, onRetry }: { setup: Setup; onRetry: () => void }) {
+  if (setup.stage === "error") {
+    return (
+      <div className="flex flex-col items-center gap-3 text-sm">
+        <p className="text-destructive-foreground">{setup.message}</p>
+        <Button size="sm" onClick={onRetry}>Try again</Button>
+      </div>
+    );
+  }
+  const at = SETUP_STEPS.findIndex((x) => x.stage === setup.stage);
+  return (
+    <ol className="flex flex-col gap-2 text-start text-sm">
+      {SETUP_STEPS.map((x, i) => (
+        <li key={x.stage} className={`flex items-center gap-2 ${i > at ? "text-muted-foreground" : ""}`}>
+          {i < at ? <Check className="size-4 text-success-foreground" /> : i === at ? <Loader2 className="size-4 animate-spin" /> : <span className="size-4" />}
+          {x.label}
+        </li>
+      ))}
+    </ol>
+  );
+}
 
 interface Props {
   accounts: Account[];
@@ -21,8 +53,18 @@ interface Props {
   loading: boolean;
   runs: Run[];
   keys: PqKey[];
+  /** The one-click setup, while it runs. */
+  setup: Setup | null;
+  /** The server can drip test ETH. */
+  canFund: boolean;
+  /** The account being funded right now. */
+  funding: string | null;
   onSelect: (address: string) => void;
+  /** One click: key, account and funds. */
   onCreate: () => void;
+  /** The step-by-step wizard, for an account with other settings. */
+  onCustomize: () => void;
+  onFund: (account: Account) => void;
   onSend: () => void;
   onSettings: () => void;
   onOpenRun: (id: number) => void;
@@ -30,7 +72,7 @@ interface Props {
 }
 
 /** The dashboard: every account this browser made, and the selected one as a wallet. */
-export function WalletView({ accounts, active, loading, runs, keys, onSelect, onCreate, onSend, onSettings, onOpenRun, onRefresh }: Props) {
+export function WalletView({ accounts, active, loading, runs, keys, setup, canFund, funding, onSelect, onCreate, onCustomize, onFund, onSend, onSettings, onOpenRun, onRefresh }: Props) {
   const account = accounts.find((a) => a.address === active) ?? null;
 
   if (accounts.length === 0) {
@@ -49,7 +91,7 @@ export function WalletView({ accounts, active, loading, runs, keys, onSelect, on
                   <EmptyMedia>
                     <img src="/wizard.png" alt="" className="size-14 rounded-md" style={{ imageRendering: "pixelated" }} />
                   </EmptyMedia>
-                  <EmptyTitle>No accounts yet</EmptyTitle>
+                  <EmptyTitle>{setup ? "Setting up your account" : "No accounts yet"}</EmptyTitle>
                   <EmptyDescription>
                     An ERC-8286 account is a modular smart account that sends{" "}
                     <a className="underline underline-offset-4" href="https://eips.ethereum.org/EIPS/eip-8141" target="_blank" rel="noreferrer">
@@ -59,9 +101,18 @@ export function WalletView({ accounts, active, loading, runs, keys, onSelect, on
                   </EmptyDescription>
                 </EmptyHeader>
                 <EmptyContent>
-                  <Button onClick={onCreate}>
-                    <Plus /> Create an account
-                  </Button>
+                  {setup ? (
+                    <SetupProgress setup={setup} onRetry={onCreate} />
+                  ) : (
+                    <div className="flex flex-col items-center gap-2">
+                      <Button onClick={onCreate}>
+                        <Plus /> Create an account
+                      </Button>
+                      <Button variant="ghost" size="sm" onClick={onCustomize}>
+                        <SlidersHorizontal /> Customize it first
+                      </Button>
+                    </div>
+                  )}
                 </EmptyContent>
               </Empty>
             </CardPanel>
@@ -82,7 +133,7 @@ export function WalletView({ accounts, active, loading, runs, keys, onSelect, on
             <CardDescription>Total balance</CardDescription>
             <CardTitle className="text-2xl tabular-nums">{ethStr(total)} ETH</CardTitle>
             <CardDescription>
-              {accounts.length} account{accounts.length > 1 ? "s" : ""} on Hegotá
+              {accounts.length} account{accounts.length > 1 ? "s" : ""} on {net.name}
             </CardDescription>
           </CardHeader>
           <CardPanel className="flex flex-col gap-1 pt-0">
@@ -106,9 +157,15 @@ export function WalletView({ accounts, active, loading, runs, keys, onSelect, on
                 <span className="text-sm tabular-nums">{ethStr(a.balance)}</span>
               </button>
             ))}
-            <Button variant="outline" className="mt-2" onClick={onCreate}>
-              <Plus /> New account
-            </Button>
+            <div className="mt-2 flex gap-2">
+              <Button variant="outline" className="flex-1" onClick={onCreate} loading={setup !== null && setup.stage !== "error"}>
+                <Plus /> New account
+              </Button>
+              <Button variant="ghost" size="icon" onClick={onCustomize} title="New account with custom settings" aria-label="New account with custom settings">
+                <SlidersHorizontal />
+              </Button>
+            </div>
+            {setup?.stage === "error" && <p className="text-xs text-destructive-foreground">{setup.message}</p>}
           </CardPanel>
         </Card>
 
@@ -118,9 +175,13 @@ export function WalletView({ accounts, active, loading, runs, keys, onSelect, on
 
             <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
               <Action icon={<Send className="size-5" />} label="Send" primary onClick={onSend} disabled={account.stale} />
-              <Action icon={<Droplet className="size-5" />} label="Fund" href={FAUCET} />
+              {canFund ? (
+                <Action icon={funding === account.address ? <Loader2 className="size-5 animate-spin" /> : <Droplet className="size-5" />} label={funding === account.address ? "Funding" : "Fund"} onClick={() => onFund(account)} disabled={funding !== null || account.stale} />
+              ) : (
+                <Action icon={<Droplet className="size-5" />} label="Fund" href={net.faucet} />
+              )}
               <Action icon={<Settings className="size-5" />} label="Settings" onClick={onSettings} disabled={account.stale} />
-              <Action icon={<ArrowUpRight className="size-5" />} label="Explorer" href={`${DORA}/address/${account.address}`} />
+              <Action icon={<ArrowUpRight className="size-5" />} label="Explorer" href={`${net.explorer}/address/${account.address}`} />
             </div>
 
             <Activity account={account} runs={runs} onOpenRun={onOpenRun} />
@@ -203,7 +264,7 @@ function WalletCard({ account, onRefresh }: { account: Account; onRefresh: (addr
             post-quantum
           </span>
           {!account.deployed && (
-            <Hint text="No code at this address yet. The first transaction carries a deploy frame that creates it.">
+            <Hint text="No code at this address yet. Its first send creates it, in the pre-verification transaction.">
               <span className="rounded-full bg-amber-300/20 px-2 py-0.5 text-xs text-amber-100 ring-1 ring-amber-200/25">not created yet</span>
             </Hint>
           )}

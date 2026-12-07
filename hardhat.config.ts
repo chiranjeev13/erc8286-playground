@@ -91,11 +91,10 @@ const config: HardhatUserConfig = {
   paths: { sources: "src" },
   solidity: {
     compilers: [{ version: "0.8.36", settings: { optimizer: { enabled: true, runs: 200 } } }],
-    // The vendored SPHINCS verifier is one large assembly block and only fits the stack
-    // through the IR pipeline. It uses no EIP-8141 opcode, so it is the one file built this
-    // way; nothing else imports it.
+    // The vendored leanSPHINCS verifier is built with its upstream optimizer settings
+    // (slice-so/wallet's foundry.toml: 1,000,000 runs).
     overrides: {
-      "src/pq/SphincsVerifier.sol": { version: "0.8.36", settings: { optimizer: { enabled: true, runs: 200 }, viaIR: true } },
+      "src/pq/LeanSphincsVerifier.sol": { version: "0.8.36", settings: { optimizer: { enabled: true, runs: 1_000_000 } } },
     },
   },
   networks: {
@@ -106,19 +105,20 @@ const config: HardhatUserConfig = {
       chainId: 3151908,
       accounts: keys(hegotaEnv),
     },
-    // ethpandaops' EIP-8141 + EIP-8250 devnet (geth / reth / ethrex). The public RPC is an
-    // eRPC proxy that drops non-standard methods, so ethrex_simulateFrameTransaction is
-    // unavailable through it.
+    // ethpandaops' bogota-devnet-2: EIP-8141 + EIP-8250 and the other Bogota EIPs, on geth,
+    // reth, erigon, besu, nethermind and ethrex. The public RPC is an eRPC proxy that drops
+    // non-standard methods, so ethrex_simulateFrameTransaction is unavailable through it.
+    // (bogota-devnet-1, chain 7038851975, was shut down on 2026-10-29.)
     bogota: {
       type: "http",
       chainType: "l1",
-      url: bogotaEnv.DEVNET_RPC ?? "https://rpc.bogota-devnet-1.ethpandaops.io",
-      chainId: 7038851975,
+      url: bogotaEnv.DEVNET_RPC ?? "https://rpc.bogota-devnet-2.ethpandaops.io",
+      chainId: 7076692741,
       accounts: keys(bogotaEnv),
     },
-    // ethrex's public Hegota testnet. Same wire format and TXPARAM layout as bogota, but
-    // NONCE_MANAGER is still at 0x...8250 (see nonceManagerFor), and it serves
-    // ethrex_simulateFrameTransaction.
+    // ethrex's public Hegota testnet. It runs the bogota-devnet-1 wire format (three fee
+    // fields), which scripts/lib/frametx.ts no longer encodes, and NONCE_MANAGER is still at
+    // 0x...8250 (see nonceManagerFor). It serves ethrex_simulateFrameTransaction.
     "hegota-testnet": {
       type: "http",
       chainType: "l1",

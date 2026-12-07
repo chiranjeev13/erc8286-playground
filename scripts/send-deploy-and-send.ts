@@ -17,10 +17,11 @@
 // the counterfactual address with 0.01 ETH, since the account pays for its own creation. The
 // wallet is the deployer key; a pq variant generates a fresh SPHINCS key. DEPLOY_GAS,
 // DEPLOY_STATE, VERIFY_GAS and PAY_GAS override the declared limits.
-import { encodeAbiParameters, encodeFunctionData, encodePacked, getAddress, keccak256, numberToHex, parseEther, toHex, type Hex } from "viem";
-import { Frame, FrameMode, FrameTx, KEYED_NONCE_STATE_GAS, authDigest, nonceManagerFor, nonceSlot, witnessRef, witnessSig } from "./lib/frametx.js";
+import { readFileSync } from "node:fs";
+import { bytesToHex, encodeAbiParameters, encodeFunctionData, encodePacked, getAddress, hexToBytes, keccak256, numberToHex, parseEther, toHex, type Hex } from "viem";
+import { ECDSA_SIG_LEN, Frame, FrameMode, FrameTx, KEYED_NONCE_STATE_GAS, LEAN_SPHINCS_SIG_LEN, authDigest, maxFeeFor, nonceManagerFor, nonceSlot, placeholder, witnessRef, witnessSig } from "./lib/frametx.js";
 import { connect, need, simulate, type TypedReceipt } from "./lib/connect.js";
-import { keyFromSecret, randomSecret, sign } from "../site/src/lib/pq/sphincs.mjs";
+import { loadLeanSphincs } from "../site/src/lib/pq/lean-sphincs/index.js";
 
 const VERIFY_ABI = [{ type: "function", name: "verify", inputs: [{ type: "bytes" }], outputs: [] }] as const;
 const PAY_ABI = [{ type: "function", name: "pay", inputs: [], outputs: [] }] as const;
@@ -40,8 +41,11 @@ const impl = getAddress(need(env, "ERC8286FRAMEACCOUNT_ADDRESS", ""));
 const paymaster = getAddress(need(env, "PAYMASTER_ADDRESS", "deploy one from the playground, or any Paymaster"));
 const validator = getAddress(need(env, pq ? "SPHINCSFRAMEVALIDATOR_ADDRESS" : "ECDSAFRAMEVALIDATOR_ADDRESS", ""));
 
-const key = pq ? keyFromSecret(randomSecret()) : null;
-const initData = pq ? (`0x${key!.pkSeed.slice(2, 34)}${key!.pkRoot.slice(2, 34)}` as `0x${string}`) : owner.address;
+const lean = pq ? await loadLeanSphincs(readFileSync("site/src/lib/pq/lean-sphincs/signer.wasm")) : null;
+const seed = crypto.getRandomValues(new Uint8Array(32));
+const publicKey = lean ? lean.publicKey(seed) : null;
+// leanSPHINCS: PK.seed(16) || PK.root(16), the clone's initData as it is.
+const initData = publicKey ? bytesToHex(publicKey) : owner.address;
 const scopes = payer ? 2 : 3;
 const args = encodePacked(["address", "uint8", "uint8", "uint8", "bytes"], [validator, scopes, 0x0f, 0, initData]); // all shapes, protocol route
 const salt = keccak256(numberToHex(Date.now(), { size: 32 }));
@@ -57,17 +61,18 @@ if (!payer) {
 const nonceKeys = [BigInt(validator)];
 const nonce = Number(BigInt((await client.getStorageAt({ address: nonceManagerFor(chainId), slot: nonceSlot(sender, nonceKeys[0]!) })) ?? "0x0"));
 const block = await client.getBlock();
-const maxFee = (block.baseFeePerGas ?? 0n) * 2n + 1_000_000_000n;
+// max_fee is a budget for the whole transaction (EIP-8141), sized below from its max_gas.
+let maxFee = 0n;
 const senderFrames = [new Frame({ mode: FrameMode.SENDER, target: "0x000000000000000000000000000000000000dEaD", gasLimit: 30_000, stateGasLimit: 200_000, value: parseEther("0.0001") })];
 
 const deployGas = n("DEPLOY_GAS", 30_000);
 const deployState = n("DEPLOY_STATE", pq ? 340_000 : 320_000);
-const verifyGas = n("VERIFY_GAS", pq ? 455_000 : 100_000);
+const verifyGas = n("VERIFY_GAS", pq ? 300_000 : 100_000);
 const payGas = n("PAY_GAS", 15_000);
-// Built once without the signature, whose ARBITRARY entry sig_hash elides, then signed and
-// rebuilt with it. A SPHINCS key signs sig_hash itself; a wallet, the typed data around it.
+// Built once with a placeholder as long as the signature, whose ARBITRARY entry sig_hash elides
+// down to its length, then signed and rebuilt with it. A SPHINCS key signs sig_hash itself; a wallet, the typed data around it.
 const build = (sig?: Hex) => new FrameTx({
-  chainId, nonceKeys, nonceSeq: nonce, sender, signatures: [witnessSig(sig)], maxPriorityFee: 1_000_000_000n, maxFee,
+  chainId, nonceKeys, nonceSeq: nonce, sender, signatures: [witnessSig(sig ?? placeholder(pq ? LEAN_SPHINCS_SIG_LEN : ECDSA_SIG_LEN))], maxPriorityFee: 1_000_000_000n, maxFee,
   frames: [
     new Frame({ mode: FrameMode.DEFAULT, flags: 0, target: factory, gasLimit: deployGas, stateGasLimit: deployState, data: encodeFunctionData({ abi: FACTORY_ABI, functionName: "createAccount", args: [impl, args, salt] }) }),
     new Frame({ mode: FrameMode.VERIFY, flags: scopes, target: sender, gasLimit: verifyGas, stateGasLimit: payer ? 0 : KEYED_NONCE_STATE_GAS, data: encodeFunctionData({ abi: VERIFY_ABI, functionName: "verify", args: [witnessRef()] }) }),
@@ -75,13 +80,16 @@ const build = (sig?: Hex) => new FrameTx({
     ...senderFrames,
   ],
 });
+maxFee = maxFeeFor(build(), block.baseFeePerGas ?? 0n, 1_000_000_000n);
 const unsigned = build();
-const tx = build(pq ? sign(key!, unsigned.sigHash()) : await owner.sign({ hash: authDigest(unsigned) }));
+const tx = build(lean ? bytesToHex(lean.sign(seed, hexToBytes(unsigned.sigHash()), publicKey!)) : await owner.sign({ hash: authDigest(unsigned) }));
 console.log(`prefix limits: gas ${deployGas + verifyGas + (payer ? payGas : 0)}  state ${deployState + KEYED_NONCE_STATE_GAS}`);
 const raw = tx.raw();
 const sim = await simulate(client, raw);
 console.log("simulation:", JSON.stringify({ valid: sim?.valid, violation: sim?.violation, prefixShape: sim?.prefixShape, payer: sim?.payer, frames: sim?.frames?.map((f) => `${f.succeeded ? "ok" : "fail"}/${Number(f.gasUsed)}`) }));
-if (!sim?.valid || process.env.SUBMIT !== "1") process.exit(sim?.valid ? 0 : 1);
+// No simulation where the RPC has none (bogota-devnet-2's public one): the mempool decides.
+if (sim ? !sim.valid : false) process.exit(1);
+if (process.env.SUBMIT !== "1") process.exit(0);
 
 const hash = await client.sendRawTransaction({ serializedTransaction: raw });
 console.log("submitted", hash);

@@ -2,6 +2,7 @@
 pragma solidity ^0.8.21;
 
 import {IFrameValidator} from "./interfaces/IFrameValidator.sol";
+import {IPreverifyingValidator} from "./interfaces/IPreverifyingValidator.sol";
 import {IERC8286FrameAccount} from "./interfaces/IERC8286FrameAccount.sol";
 import {IERC7579Module} from "@openzeppelin/contracts/interfaces/draft-IERC7579.sol";
 import {LibERC8286} from "./lib/LibERC8286.sol";
@@ -252,6 +253,20 @@ contract ERC8286FrameAccount is IERC8286FrameAccount, IERC7579Execution {
 
     /// @dev True only for a mode whose bits are all set in `approvalScopes`. APPROVE_NONE is
     /// never supported: EIP-8141 rejects an APPROVE carrying scope 0.
+    /// @dev Hands an installed validator its owner's signature of a coming transaction's
+    /// `sig_hash`, outside any frame transaction (see IPreverifyingValidator). Open to anyone:
+    /// the validator records nothing unless the signature is the owner's.
+    function preverify(address validator, bytes32 digest, bytes calldata proof) external {
+        require(isValidatorInstalled(validator), "validator not installed");
+        (bool ok, bytes memory ret) =
+            validator.delegatecall(abi.encodeCall(IPreverifyingValidator.preverify, (digest, proof)));
+        if (!ok) {
+            assembly ("memory-safe") {
+                revert(add(ret, 0x20), mload(ret))
+            }
+        }
+    }
+
     function supportsApprovalMode(uint8 approvalMode) public view override returns (bool) {
         return approvalMode != LibERC8286.APPROVE_NONE && approvalMode & ~approvalScopes() == 0;
     }

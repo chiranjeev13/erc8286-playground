@@ -16,9 +16,11 @@
     "deploy:testnet": "hardhat run scripts/deploy.ts --network hegota-testnet",
     "deploy:pq": "hardhat run scripts/deploy-pq.ts --network hegota",
     "deploy:pq:testnet": "hardhat run scripts/deploy-pq.ts --network hegota-testnet",
+    "deploy:pq:bogota": "hardhat run scripts/deploy-pq.ts --network bogota",
     "deploy:validators:testnet": "hardhat run scripts/deploy-validators.ts --network hegota-testnet",
     "deploy:factory": "hardhat run scripts/deploy-factory.ts --network hegota",
     "deploy:factory:testnet": "hardhat run scripts/deploy-factory.ts --network hegota-testnet",
+    "deploy:factory:bogota": "hardhat run scripts/deploy-factory.ts --network bogota",
     "send": "hardhat run scripts/send-frame-tx.ts --network hegota",
     "send:bogota": "hardhat run scripts/send-frame-tx.ts --network bogota",
     "send:testnet": "hardhat run scripts/send-frame-tx.ts --network hegota-testnet",
@@ -28,7 +30,8 @@
     "send:deploy": "hardhat run scripts/send-deploy-and-send.ts --network hegota",
     "send:deploy:bogota": "hardhat run scripts/send-deploy-and-send.ts --network bogota",
     "send:deploy:testnet": "hardhat run scripts/send-deploy-and-send.ts --network hegota-testnet",
-    "test:encoder": "hardhat run scripts/frametx-selftest.ts"
+    "test:encoder": "hardhat run scripts/frametx-selftest.ts",
+    "test:leansphincs": "hardhat run scripts/leansphincs-selftest.ts"
   },
   "devDependencies": {
     "@types/node": "^26.2.0",

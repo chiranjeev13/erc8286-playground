@@ -1,8 +1,9 @@
-// Deploys the post-quantum signing path: the SPHINCS verifier and the frame validator
-// that uses it.
+// Deploys the post-quantum signing path: the leanSPHINCS verifier (ERC-7913) and the frame
+// validator that uses it.
 //
 //   npm run deploy:pq            # hegota
 //   npm run deploy:pq:testnet    # hegota testnet
+//   npm run deploy:pq:bogota     # bogota-devnet-2
 //
 // Both are ordinary type-2 transactions. The validator is delegatecalled by accounts and
 // keeps each account's public key in that account's storage, so one deployment serves all.
@@ -26,5 +27,5 @@ async function deploy(name: string, contract: string, source: string, args: unkn
   return contractAddress;
 }
 
-const verifier = await deploy("SPHINCSVERIFIER", "SphincsVerifier_v2", "pq/SphincsVerifier");
+const verifier = await deploy("SPHINCSVERIFIER", "LeanSphincsVerifier", "pq/LeanSphincsVerifier");
 await deploy("SPHINCSFRAMEVALIDATOR", "SphincsFrameValidator", "SphincsFrameValidator", [verifier]);

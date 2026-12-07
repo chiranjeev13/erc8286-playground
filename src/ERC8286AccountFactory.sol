@@ -3,6 +3,10 @@ pragma solidity ^0.8.21;
 
 import {Clones} from "@openzeppelin/contracts/proxy/Clones.sol";
 
+interface IPreverifyingAccount {
+    function preverify(address validator, bytes32 digest, bytes calldata proof) external;
+}
+
 /// @notice Creates ERC-8286 accounts as EIP-1167 clones with their configuration appended to
 /// their code (see LibCloneConfig). Nothing is written to storage at creation, which is what
 /// lets an account be deployed by the first frame of the transaction it then approves and
@@ -32,7 +36,7 @@ contract ERC8286AccountFactory {
     /// `Create2.deploy`, whose balance check uses SELFBALANCE: this runs in an EIP-8141
     /// deploy frame, part of the validation prefix, where that opcode is banned.
     function createAccount(address implementation, bytes calldata args, bytes32 salt)
-        external
+        public
         wellFormed(implementation, args)
         returns (address account)
     {
@@ -49,6 +53,22 @@ contract ERC8286AccountFactory {
         }
         require(account != address(0), "create2 failed");
         emit AccountCreated(account, implementation, args, salt);
+    }
+
+    /// @dev Creates the account if it does not exist yet, then hands its validator the owner's
+    /// signature of a coming transaction (ERC8286FrameAccount.preverify). One ordinary
+    /// transaction readies an account's first frame transaction, which then needs no deploy frame.
+    function createAccountAndPreverify(
+        address implementation,
+        bytes calldata args,
+        bytes32 salt,
+        address validator,
+        bytes32 digest,
+        bytes calldata proof
+    ) external returns (address account) {
+        account = Clones.predictDeterministicAddressWithImmutableArgs(implementation, args, salt);
+        if (account.code.length == 0) createAccount(implementation, args, salt);
+        IPreverifyingAccount(account).preverify(validator, digest, proof);
     }
 
     function predict(address implementation, bytes calldata args, bytes32 salt) external view returns (address) {

@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardDescription, CardFooter, CardHeader, CardPanel, CardTitle } from "@/components/ui/card";
 import { Spinner } from "@/components/ui/spinner";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { DORA, short, type Receipt, type SentFrame } from "@/lib/api";
+import { net, short, type Receipt, type SentFrame } from "@/lib/api";
 import { SignatureView, type SignatureInfo } from "@/components/SignatureView";
 import { FrameReplay } from "@/components/FrameReplay";
 
@@ -23,6 +23,8 @@ export interface Run {
   /** The account's signature, once made. */
   signature?: SignatureInfo;
   hash?: string;
+  /** The ordinary transaction that checked the signature on chain and recorded sig_hash. */
+  preverifyHash?: string;
   receipt?: Receipt;
   /** From /send: declared gas limit per frame, the keyed nonce used, the escrowed max cost. */
   gasLimits?: number[];
@@ -51,7 +53,7 @@ export function ResultStep({ run, history, onAgain, onWallet }: Props) {
   const r = run.receipt;
   const stages = [
     { name: "Post-quantum signature", state: run.status === "signing" ? "busy" : run.status === "error" ? "bad" : "ok" },
-    { name: "Node simulation", state: run.status === "signing" ? "wait" : run.status === "simulating" ? "busy" : run.status === "refused" || run.status === "error" ? "bad" : "ok" },
+    { name: "Signature checked on chain", state: run.status === "signing" ? "wait" : run.status === "simulating" ? "busy" : run.status === "refused" || run.status === "error" ? "bad" : "ok" },
     { name: "Submitted", state: run.status === "submitted" || run.status === "mined" || run.status === "reverted" ? "ok" : run.status === "simulating" || run.status === "signing" ? "wait" : "skip" },
     { name: "Mined", state: run.status === "mined" || run.status === "reverted" ? "ok" : run.status === "submitted" ? "busy" : run.status === "simulating" || run.status === "signing" ? "wait" : "skip" },
   ] as const;
@@ -82,9 +84,14 @@ export function ResultStep({ run, history, onAgain, onWallet }: Props) {
                 <AlertDescription>{run.status === "refused" ? <>Nothing happened and nobody paid. Reason: <span className="font-mono">{run.message}</span></> : run.message}</AlertDescription>
               </Alert>
             )}
+            {run.preverifyHash && (
+              <Button variant="link" className="mt-4 me-4 px-0" render={<a href={`${net.explorer}/tx/${run.preverifyHash}`} target="_blank" rel="noreferrer" />}>
+                Signature check {short(run.preverifyHash)} <ExternalLink />
+              </Button>
+            )}
             {run.hash && (
-              <Button variant="link" className="mt-4 px-0" render={<a href={`${DORA}/tx/${run.hash}`} target="_blank" rel="noreferrer" />}>
-                {short(run.hash)} <ExternalLink />
+              <Button variant="link" className="mt-4 px-0" render={<a href={`${net.explorer}/tx/${run.hash}`} target="_blank" rel="noreferrer" />}>
+                Frame transaction {short(run.hash)} <ExternalLink />
               </Button>
             )}
           </CardPanel>
@@ -141,7 +148,7 @@ export function ResultStep({ run, history, onAgain, onWallet }: Props) {
                     <TableCell><Badge variant={TONE[h.status]}>{h.status}</Badge></TableCell>
                     <TableCell className="text-end">
                       {h.hash ? (
-                        <a className="font-mono text-xs underline-offset-4 hover:underline" href={`${DORA}/tx/${h.hash}`} target="_blank" rel="noreferrer">
+                        <a className="font-mono text-xs underline-offset-4 hover:underline" href={`${net.explorer}/tx/${h.hash}`} target="_blank" rel="noreferrer">
                           {short(h.hash)}
                         </a>
                       ) : (

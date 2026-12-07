@@ -15,21 +15,27 @@ interface Segment {
 }
 
 const N = 16;
-/** sphincs-g: R, then 19 FORS trees (secret + 9-node auth path), then 5 hypertree layers
- * (35 WOTS chains + 4-node auth path). 16 + 19*160 + 5*624 = 6176. */
+/** leanSPHINCS, as LeanSphincsVerifier reads it: R, then 24 FORS trees (secret + 10-node auth
+ * path), then 3 hypertree layers (counter, 64 WOTS chains of w=4, auth path of 8, 8 and 10
+ * nodes). 16 + 24*176 + 1156 + 1156 + 1188 = 7740. */
+const LAYERS = [
+  { height: 8, what: "the FORS key" },
+  { height: 8, what: "the bottom tree's root" },
+  { height: 10, what: "the middle tree's root, up to PK.root" },
+];
 const PQ_SEGMENTS: Segment[] = [
-  { name: "R", bytes: N, color: "bg-foreground", hint: "Randomizer, 16 bytes: keccak(skPrf || message). Everything after is derived from H_msg(R, pk, message)." },
-  ...Array.from({ length: 19 }, (_, i) => ({
+  { name: "R", bytes: N, color: "bg-foreground", hint: "Randomizer, 16 bytes. The digest that picks the FORS leaves and the bottom tree is keccak(R || public key || message)." },
+  ...Array.from({ length: 24 }, (_, i) => ({
     name: `FORS ${i + 1}`,
-    bytes: N * (1 + 9),
+    bytes: N * (1 + 10),
     color: i % 2 ? "bg-info" : "bg-info/60",
-    hint: `FORS tree ${i + 1} of 19: one revealed secret (16 bytes) and a 9-node authentication path (144 bytes). Each tree signs 9 bits of the digest.`,
+    hint: `FORS tree ${i + 1} of 24: one revealed secret (16 bytes) and a 10-node authentication path (160 bytes). Each tree signs 10 bits of the digest.`,
   })),
-  ...Array.from({ length: 5 }, (_, i) => ({
+  ...LAYERS.map((l, i) => ({
     name: `Layer ${i + 1}`,
-    bytes: N * (35 + 4),
+    bytes: 4 + N * (64 + l.height),
     color: i % 2 ? "bg-warning" : "bg-warning/60",
-    hint: `Hypertree layer ${i + 1} of 5: a WOTS+ signature of the layer below (35 chains, 560 bytes) and a 4-node authentication path (64 bytes). Layer 5 reaches pkRoot.`,
+    hint: `Hypertree layer ${i + 1} of 3: a 4-byte counter, a one-time signature of ${l.what} (64 chains of w=4, 1,024 bytes) and a ${l.height}-node authentication path (${N * l.height} bytes).`,
   })),
 ];
 const ECDSA_SEGMENTS: Segment[] = [
@@ -37,7 +43,7 @@ const ECDSA_SEGMENTS: Segment[] = [
   { name: "s", bytes: 32, color: "bg-warning", hint: "proof scalar, 32 bytes" },
   { name: "v", bytes: 1, color: "bg-foreground", hint: "recovery id, 1 byte" },
 ];
-const PQ_BYTES = 6176;
+const PQ_BYTES = 7740;
 const ECDSA_BYTES = 65;
 
 export interface SignatureInfo {
@@ -65,7 +71,7 @@ export function SignatureView({ sig }: { sig: SignatureInfo }) {
       <CardHeader>
         <CardTitle>The post-quantum signature</CardTitle>
         <CardDescription>
-          <Hint text="sphincs-g, hash-based. The validator recomputes the FORS roots and walks the hypertree back up to pkRoot: about 389k gas of keccak256.">
+          <Hint text="leanSPHINCS, hash-based. LeanSphincsVerifier recomputes the FORS roots and walks the hypertree back up to PK.root: nothing but keccak256.">
             {bytes.toLocaleString("en-US")} bytes, {Math.round(PQ_BYTES / ECDSA_BYTES)} times an ECDSA signature. It is nothing but hashes and the preimages that open them.
           </Hint>
           {sig.ms !== undefined && <> Signed in this browser in {Math.round(sig.ms).toLocaleString("en-US")} ms.</>}
@@ -77,11 +83,11 @@ export function SignatureView({ sig }: { sig: SignatureInfo }) {
           <ByteBar segments={ECDSA_SEGMENTS} total={PQ_BYTES} label="An ECDSA signature, to the same scale" />
         </div>
         <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
-          {[PQ_SEGMENTS[0]!, PQ_SEGMENTS[1]!, PQ_SEGMENTS[20]!].map((s) => (
+          {[PQ_SEGMENTS[0]!, PQ_SEGMENTS[1]!, PQ_SEGMENTS[25]!].map((s) => (
             <span key={s.name} className="inline-flex items-center gap-1.5">
               <span className={`inline-block size-2.5 rounded-sm ${s.color}`} />
               <Hint text={s.hint}>
-                {s.name.startsWith("FORS") ? "19 FORS trees, 160 bytes each" : s.name.startsWith("Layer") ? "5 hypertree layers, 624 bytes each" : `${s.name}, ${s.bytes} byte${s.bytes > 1 ? "s" : ""}`}
+                {s.name.startsWith("FORS") ? "24 FORS trees, 176 bytes each" : s.name.startsWith("Layer") ? "3 hypertree layers, about 1,160 bytes each" : `${s.name}, ${s.bytes} byte${s.bytes > 1 ? "s" : ""}`}
               </Hint>
             </span>
           ))}

@@ -27,7 +27,7 @@ import {
   size,
   type Hex,
 } from "viem";
-import { Frame, FrameMode, FrameTx, KEYED_NONCE_STATE_GAS, authDigest, nonceManagerFor, nonceSlot, witnessRef, witnessSig } from "./lib/frametx.js";
+import { ECDSA_SIG_LEN, Frame, FrameMode, FrameTx, KEYED_NONCE_STATE_GAS, authDigest, maxFeeFor, nonceManagerFor, nonceSlot, placeholder, witnessRef, witnessSig } from "./lib/frametx.js";
 import { connect, need, simulate, type TypedReceipt } from "./lib/connect.js";
 
 const APPROVE_SCOPE_EXECUTION_AND_PAYMENT = 0x03;
@@ -95,7 +95,8 @@ const nonce = Number(BigInt(stored ?? "0x0"));
 const balance = await client.getBalance({ address: account });
 const block = await client.getBlock();
 const maxPriorityFee = 1_000_000_000n;
-const maxFee = (block.baseFeePerGas ?? 0n) * 2n + maxPriorityFee;
+// max_fee is a budget for the whole transaction (EIP-8141), sized below from its max_gas.
+let maxFee = 0n;
 
 console.log(`account   ${account}  balance ${formatEther(balance)} ETH  nonce ${nonce}`);
 console.log(`validator ${validator}  owner ${owner.address}  nonce_seq ${nonce}`);
@@ -109,8 +110,9 @@ const senderFrame = new Frame({
   value: amount,
 });
 
-// The signature rides in an ARBITRARY entry whose bytes sig_hash elides, so the transaction
-// is built once without it, signed, and rebuilt with it; the hash it signs does not move.
+// The signature rides in an ARBITRARY entry whose bytes sig_hash elides (keeping only their
+// length), so the transaction is built once with a placeholder as long as the signature,
+// signed, and rebuilt with it; the hash it signs does not move.
 // The VERIFY frame's data only names that entry, through the account's verify(bytes).
 const build = (signature?: Hex) =>
   new FrameTx({
@@ -129,11 +131,12 @@ const build = (signature?: Hex) =>
       }),
       senderFrame,
     ],
-    signatures: [witnessSig(signature)],
+    signatures: [witnessSig(signature ?? placeholder(ECDSA_SIG_LEN))],
     maxPriorityFee,
     maxFee,
   });
 
+maxFee = maxFeeFor(build(), block.baseFeePerGas ?? 0n, maxPriorityFee);
 const digest = authDigest(build());
 // ECDSAFrameValidator reads r(32) || s(32) || v(1) and hands them to ecrecover, which wants
 // v in {27,28} -- which is exactly what a viem account's `sign` serializes.

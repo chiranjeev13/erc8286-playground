@@ -5,7 +5,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardAction, CardDescription, CardHeader, CardPanel, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
-import { api, ethStr, short, DORA, type Account, type HistoryItem } from "@/lib/api";
+import { api, ethStr, short, net, type Account, type HistoryItem } from "@/lib/api";
 import { TONE, type Run } from "@/steps/ResultStep";
 
 const PAGE = 10;
@@ -130,7 +130,7 @@ export function Activity({ account, runs, onOpenRun }: Props) {
           <p className="text-sm text-destructive-foreground">Could not load the history: {error}</p>
         ) : items!.length === 0 && pending.length === 0 ? (
           <p className="text-sm text-muted-foreground">
-            Nothing yet. {account.deployed ? "" : "The account is created by its first transaction. "}Press Send to build a frame transaction.
+            Nothing yet. {account.deployed ? "" : "The account is created by its first send. "}Press Send to build a frame transaction.
           </p>
         ) : (
           <ul className="-mx-2 flex flex-col">
@@ -202,7 +202,7 @@ export function Activity({ account, runs, onOpenRun }: Props) {
                             <Play /> Replay frames
                           </Button>
                         )}
-                        <Button size="sm" variant="outline" render={<a href={`${DORA}/tx/${h.hash}`} target="_blank" rel="noreferrer" />}>
+                        <Button size="sm" variant="outline" render={<a href={`${net.explorer}/tx/${h.hash}`} target="_blank" rel="noreferrer" />}>
                           Explorer <ExternalLink />
                         </Button>
                       </div>

@@ -18,13 +18,16 @@ export function PqKeys({ keys, accounts }: { keys: PqKey[]; accounts: Account[] 
       <CardHeader>
         <CardTitle>Post-quantum keys</CardTitle>
         <CardDescription>
-          <Hint text="sphincs-g (n=16 h=20 d=5 a=9 k=19 w=16, keccak256), kept in localStorage. No wallet can hold one yet; the account checks the signature itself in its VERIFY frame. Demo storage, test funds only.">
-            SPHINCS keys kept in this browser.
+          <Hint text="leanSPHINCS (keccak256; hypertree 8+8+10, 24 FORS trees of height 10, w=4), the parameter set EIP-8141 names. A 32-byte seed in localStorage; no wallet can hold one yet. The account checks the signature itself in its VERIFY frame. Demo storage, test funds only.">
+            leanSPHINCS keys kept in this browser.
           </Hint>{" "}
-          Verifier by{" "}
-          <a className="inline-flex items-center gap-1 align-middle underline underline-offset-4" href="https://github.com/RivaLabs-Core/Post-Quantum-AA-Infra" target="_blank" rel="noreferrer">
-            <img src="/rivalabs.png" alt="" className="size-4 rounded-sm" />
-            RivaLabs
+          Signed with{" "}
+          <a className="underline underline-offset-4" href="https://github.com/leanEthereum/leanVM" target="_blank" rel="noreferrer">
+            leanVM
+          </a>
+          's signer, verified by{" "}
+          <a className="underline underline-offset-4" href="https://github.com/slice-so/wallet/blob/main/packages/contracts/src/verifiers/LeanSphincsVerifier.sol" target="_blank" rel="noreferrer">
+            LeanSphincsVerifier
           </a>
           .
         </CardDescription>
@@ -84,7 +87,7 @@ export function PqKeys({ keys, accounts }: { keys: PqKey[]; accounts: Account[] 
         )}
       </CardPanel>
       <CardFooter>
-        <Button variant="outline" onClick={() => createPqKey()}>
+        <Button variant="outline" onClick={() => void createPqKey()}>
           <KeyRound /> Generate a key
         </Button>
       </CardFooter>

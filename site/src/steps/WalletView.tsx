@@ -92,13 +92,7 @@ export function WalletView({ accounts, active, loading, runs, keys, setup, canFu
                     <img src="/wizard.png" alt="" className="size-14 rounded-md" style={{ imageRendering: "pixelated" }} />
                   </EmptyMedia>
                   <EmptyTitle>{setup ? "Setting up your account" : "No accounts yet"}</EmptyTitle>
-                  <EmptyDescription>
-                    An ERC-8286 account is a modular smart account that sends{" "}
-                    <a className="underline underline-offset-4" href="https://eips.ethereum.org/EIPS/eip-8141" target="_blank" rel="noreferrer">
-                      EIP-8141
-                    </a>{" "}
-                    frame transactions.
-                  </EmptyDescription>
+                  <EmptyDescription>Smart accounts signed with leanSPHINCS, a quantum-safe signature.</EmptyDescription>
                 </EmptyHeader>
                 <EmptyContent>
                   {setup ? (
@@ -108,9 +102,6 @@ export function WalletView({ accounts, active, loading, runs, keys, setup, canFu
                       <Button onClick={onCreate}>
                         <Plus /> Create an account
                       </Button>
-                      <p className="max-w-sm text-center text-xs text-muted-foreground">
-                        Makes a post-quantum key in this browser and gives it an account address{canFund ? ", funded with test ETH" : ""}.
-                      </p>
                       <Button variant="ghost" size="sm" onClick={onCustomize}>
                         <SlidersHorizontal /> Customize it first
                       </Button>
